@@ -11,12 +11,14 @@
     <meta charset="utf-8" />
     <meta http-equiv="Content-Security-Policy" content="default-src chrome:;" />
     <title>Browser Stream</title>
+    <link rel="stylesheet" href="chrome://browser/skin/aiWindowSidebar.css" />
     <link rel="stylesheet" href="chrome://browser/content/oneagent/desktop-pip.css" />
     <script src="chrome://browser/content/oneagent/desktop-pip.js" defer="defer"></script>
   </head>
   <body>
     <div id="pip-stage">
       <canvas id="pip-stream"></canvas>
+      <div id="pip-agent-cursor" class="agent-cursor-overlay" data-cursor="default" hidden="true"></div>
       <div id="pip-empty" hidden="true">Waiting for browser frame…</div>
     </div>
 

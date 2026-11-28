@@ -27,6 +27,7 @@
   <splitter id="sidebar-splitter" class="chromeclass-extrachrome sidebar-splitter" resizebefore="sibling" resizeafter="none" hidden="true" role="separator" aria-controls="sidebar-box" data-l10n-id="sidebar-resize-splitter"/>
   <tabbox id="tabbrowser-tabbox" flex="1" tabcontainer="tabbrowser-tabs">
     <tabpanels id="tabbrowser-tabpanels" flex="1" selectedIndex="0"/>
+    <html:div id="browser-agent-cursor" class="agent-cursor-overlay" data-cursor="default" hidden="true"/>
     <html:div id="browser-notch-dots">
       <html:button id="notch-circle-trigger" type="button" tabindex="-1" aria-label="Open prompt bar"/>
       <html:span class="notch-dot notch-dot-1"/>
@@ -44,7 +45,7 @@
   </tabbox>
   <html:div id="desktop-mode-canvas" hidden="true">
     <html:div id="desktop-chat-titlebar">
-      <html:span id="desktop-chat-title">Analyze quadratic derivation</html:span>
+      <html:span id="desktop-chat-title">New chat</html:span>
     </html:div>
     <html:div id="desktop-chat-body">
     <html:aside id="desktop-chat-sidebar">
@@ -58,13 +59,8 @@
         </html:button>
       </html:div>
       <html:div id="desktop-chat-history">
-        <html:div class="desktop-history-section">Today</html:div>
-        <html:button class="desktop-history-item" type="button" selected="true">Analyze quadratic derivation</html:button>
-        <html:button class="desktop-history-item" type="button">Compare open research tabs</html:button>
-        <html:div class="desktop-history-section">Previous 7 Days</html:div>
-        <html:button class="desktop-history-item" type="button">Firefox notch architecture</html:button>
-        <html:button class="desktop-history-item" type="button">Refactor CSS token hierarchy</html:button>
-        <html:button class="desktop-history-item" type="button">Draft release notes</html:button>
+        <html:div class="desktop-history-section">Current Chat</html:div>
+        <html:button id="desktop-active-chat-item" class="desktop-history-item" type="button" selected="true">New chat</html:button>
       </html:div>
       <html:div class="desktop-sidebar-footer">
         <html:div class="desktop-pip-card">
@@ -82,8 +78,8 @@
           <html:button id="desktop-chat-header-sidebar-toggle" class="desktop-icon-btn" type="button" title="Show sidebar" hidden="true">
             <html:img src="chrome://browser/skin/sidebar-collapsed.svg" alt=""/>
           </html:button>
-          <html:button id="desktop-chat-model-btn" type="button">
-            <html:span>qwen3:8b</html:span>
+          <html:button id="desktop-chat-model-btn" type="button" title="Hardcoded Ollama model">
+            <html:span>gemma4:e4b</html:span>
             <html:img src="chrome://global/skin/icons/arrow-down-12.svg" alt=""/>
           </html:button>
         </html:div>
@@ -93,46 +89,29 @@
         </html:button>
       </html:header>
       <html:div id="desktop-chat-messages">
-        <html:div class="desktop-chat-thread">
-          <html:div class="desktop-msg desktop-msg-user">
-            <html:div class="desktop-user-bubble">
-              <html:span>Analyze </html:span>
-              <html:span class="notch-chip">
-                <html:img src="chrome://global/skin/icons/defaultFavicon.svg" alt=""/>
-                <html:span class="notch-chip-name">Firefox Source</html:span>
-              </html:span>
-              <html:span> and summarize the quadratic root formula.</html:span>
+        <html:div class="desktop-chat-thread" id="desktop-chat-thread">
+          <html:div id="desktop-chat-empty">
+            <html:div class="desktop-empty-title">gemma4:e4b Browser Agent</html:div>
+            <html:p class="desktop-empty-subtitle">Ask anything or instruct the agent to navigate pages, click, type, manage tabs, toggle sidebars, or control any aspect of Firefox.</html:p>
+            <html:div class="desktop-empty-suggestions">
+              <html:button class="desktop-suggestion-pill" type="button" data-prompt="Open a new tab to https://example.com and summarize the page">Open example.com &amp; summarize</html:button>
+              <html:button class="desktop-suggestion-pill" type="button" data-prompt="Toggle the bookmarks sidebar in Firefox">Toggle Bookmarks sidebar</html:button>
+              <html:button class="desktop-suggestion-pill" type="button" data-prompt="Inspect the active tab and summarize what is on screen">Summarize active tab</html:button>
             </html:div>
           </html:div>
-          <html:div class="desktop-msg desktop-msg-assistant chat-rich-text">
-            <html:div class="notch-status-line">Thinking…</html:div>
-            <html:div class="notch-status-line">Calling tool: read_tab…</html:div>
-            <html:h3>Analysis Overview</html:h3>
-            <html:p>
-              <html:span>Reviewed </html:span>
-              <html:span class="notch-chip">
-                <html:img src="chrome://global/skin/icons/defaultFavicon.svg" alt=""/>
-                <html:span class="notch-chip-name">@Firefox Source</html:span>
-              </html:span>
-              <html:span> with <html:strong>markdown</html:strong>, <html:em>inline italics</html:em>, and <html:code>rich tokens</html:code>.</html:span>
-            </html:p>
-            <html:ul>
-              <html:li>Unified minimalist chrome tokens and notch pill geometry</html:li>
-              <html:li>Inline math rendering such as <html:span class="notch-math-inline">E = mc<html:sup>2</html:sup></html:span></html:li>
-            </html:ul>
-            <html:div class="notch-math-block">
-              <html:span class="notch-frac">
-                <html:span class="notch-frac-num">−b ± <html:span class="notch-sqrt">√<html:span class="notch-sqrt-body">b<html:sup>2</html:sup> − 4ac</html:span></html:span></html:span>
-                <html:span class="notch-frac-den">2a</html:span>
-              </html:span>
+        </html:div>
+        <html:div id="desktop-operator-stage-host" hidden="true">
+          <html:div class="desktop-operator-frame" id="desktop-operator-frame">
+            <html:div class="desktop-operator-viewport" id="desktop-operator-viewport">
+              <html:canvas id="desktop-browser-embed" width="960" height="580"/>
+              <html:div id="desktop-operator-cursor" class="agent-cursor-overlay" data-cursor="default" hidden="true" style="left: 48%; top: 22%;"/>
             </html:div>
-            <html:div class="desktop-msg-actions">
-              <html:button class="desktop-icon-btn" type="button" title="Copy">
-                <html:img src="chrome://global/skin/icons/edit-copy.svg" alt=""/>
-              </html:button>
-              <html:button class="desktop-icon-btn" type="button" title="Regenerate">
-                <html:img src="chrome://global/skin/icons/arrow-counterclockwise-16.svg" alt=""/>
-              </html:button>
+            <html:div class="desktop-operator-timeline">
+              <html:div class="desktop-operator-track">
+                <html:div class="desktop-operator-fill" id="desktop-operator-fill"/>
+                <html:div class="desktop-operator-knob" id="desktop-operator-knob"/>
+              </html:div>
+              <html:button class="desktop-operator-live-btn" id="desktop-operator-live-btn" type="button">● LIVE</html:button>
             </html:div>
           </html:div>
         </html:div>
@@ -145,7 +124,7 @@
               <html:button id="desktop-composer-menu-btn" class="desktop-circle-mask-btn desktop-circle-pound" type="button" aria-label="Options"/>
             </html:div>
             <html:div class="desktop-composer-right">
-              <html:span class="desktop-composer-model-tag">qwen3:8b</html:span>
+              <html:span class="desktop-composer-model-tag">gemma4:e4b</html:span>
               <html:button id="desktop-composer-send-btn" class="desktop-circle-mask-btn desktop-circle-send" type="button" aria-label="Send"/>
             </html:div>
           </html:div>

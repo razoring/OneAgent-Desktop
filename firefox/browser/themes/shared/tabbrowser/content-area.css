@@ -219,6 +219,11 @@
     z-index: 2;
   }
 
+  #tabbrowser-tabbox[notch-open="true"][agent-running="true"] #browser-notch-dots .notch-dot-3 {
+    mask-image: linear-gradient(black, black), linear-gradient(black, black);
+    mask-size: 100% 100%, 8px 8px;
+  }
+
   #notch-pill-content {
     position: absolute;
     inset-inline: 0;

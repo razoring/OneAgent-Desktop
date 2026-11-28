@@ -78,7 +78,16 @@
       const notchPillContent = document.getElementById("notch-pill-content");
       const notchInput = document.getElementById("notch-input");
       const notchSendBtn = document.getElementById("notch-send-btn");
+      const desktopChatInput = document.getElementById("desktop-chat-input");
+      const desktopComposerMenuBtn = document.getElementById("desktop-composer-menu-btn");
+      const desktopComposer = document.getElementById("desktop-chat-composer");
       const pastAttachments = new Map();
+
+      function getActiveInput() {
+        return document.documentElement.hasAttribute("desktop-mode") && desktopChatInput
+          ? desktopChatInput
+          : notchInput;
+      }
 
       function createChipElement(iconSrc, labelText, tooltipText, onRemove) {
         const chip = document.createElement("span");
@@ -110,7 +119,8 @@
       }
 
       function insertNotchChip(iconSrc, labelText, tooltipText, isMention = false, replaceRange = null) {
-        if (!notchInput || !labelText) {
+        const targetInput = getActiveInput();
+        if (!targetInput || !labelText) {
           return;
         }
         if (!isMention) {
@@ -122,14 +132,14 @@
         }
         const chip = createChipElement(iconSrc, labelText, tooltipText, el => {
           el.remove();
-          notchInput.focus();
+          targetInput.focus();
         });
 
         const sel = window.getSelection();
         const space = document.createTextNode(" ");
         const range =
           replaceRange ||
-          (sel && sel.rangeCount && notchInput.contains(sel.anchorNode) ? sel.getRangeAt(0) : null);
+          (sel && sel.rangeCount && targetInput.contains(sel.anchorNode) ? sel.getRangeAt(0) : null);
         if (range) {
           range.deleteContents();
           range.insertNode(space);
@@ -139,7 +149,7 @@
           sel?.removeAllRanges();
           sel?.addRange(range);
         } else {
-          notchInput.append(chip, space);
+          targetInput.append(chip, space);
         }
       }
 
@@ -427,33 +437,35 @@
         return frag;
       }
 
-      function renderMockResponse(mdText, chipMap) {
-        if (!notchResponse) {
+      function renderRichContainer(container, mdText, chipMap = new Map(), opts = {}) {
+        if (!container) {
           return;
         }
-        notchResponse.replaceChildren();
-        const header = document.createElement("div");
-        header.className = "notch-response-header";
-        const title = document.createElement("span");
-        title.textContent = "Response Preview";
-        const closeBtn = document.createElement("button");
-        closeBtn.type = "button";
-        closeBtn.className = "notch-response-close";
-        closeBtn.textContent = "×";
-        closeBtn.addEventListener("click", () => {
-          notchResponse.hidden = true;
-          notchResponse.replaceChildren();
-        });
-        header.append(title, closeBtn);
-        notchResponse.append(header);
+        container.replaceChildren();
+        if (opts.withHeader) {
+          const header = document.createElement("div");
+          header.className = "notch-response-header";
+          const title = document.createElement("span");
+          title.textContent = opts.title || "gemma4:e4b";
+          const closeBtn = document.createElement("button");
+          closeBtn.type = "button";
+          closeBtn.className = "notch-response-close";
+          closeBtn.textContent = "×";
+          closeBtn.addEventListener("click", () => {
+            container.hidden = true;
+            container.replaceChildren();
+          });
+          header.append(title, closeBtn);
+          container.append(header);
+        }
 
-        const lines = mdText.split("\n");
+        const lines = String(mdText || "").split("\n");
         let listEl = null;
         let listTag = null;
         let i = 0;
         function flushList() {
           if (listEl) {
-            notchResponse.append(listEl);
+            container.append(listEl);
             listEl = null;
             listTag = null;
           }
@@ -471,7 +483,7 @@
             const code = document.createElement("code");
             code.textContent = codeLines.join("\n");
             pre.append(code);
-            notchResponse.append(pre);
+            container.append(pre);
             i++;
             continue;
           }
@@ -490,7 +502,7 @@
                 expr += " " + lines[i].replace(endTok, "");
               }
             }
-            notchResponse.append(renderLatex(expr, true));
+            container.append(renderLatex(expr, true));
             i++;
             continue;
           }
@@ -499,7 +511,7 @@
             flushList();
             const h = document.createElement(`h${hMatch[1].length}`);
             h.append(renderInlineRich(hMatch[2], chipMap));
-            notchResponse.append(h);
+            container.append(h);
             i++;
             continue;
           }
@@ -524,81 +536,155 @@
             const st = document.createElement("div");
             st.className = "notch-status-line";
             st.textContent = statusMatch[1];
-            notchResponse.append(st);
+            container.append(st);
           } else if (line.startsWith("> ")) {
             const bq = document.createElement("blockquote");
             bq.append(renderInlineRich(line.slice(2), chipMap));
-            notchResponse.append(bq);
+            container.append(bq);
           } else if (line.trim()) {
             const p = document.createElement("p");
             p.append(renderInlineRich(line, chipMap));
-            notchResponse.append(p);
+            container.append(p);
           }
           i++;
         }
         flushList();
-        notchResponse.hidden = false;
+        container.hidden = false;
       }
 
-      function sendNotchPrompt() {
-        if (!notchInput) {
+      function renderMockResponse(mdText, chipMap) {
+        renderRichContainer(notchResponse, mdText, chipMap, { withHeader: true });
+      }
+
+      function sendPromptFromInput(inputEl = getActiveInput()) {
+        if (window.DesktopMode?.isAgentRunning?.(window)) {
+          window.DesktopMode.stopAgent(window);
           return;
         }
-        const chipMap = new Map();
-        const usedChips = [];
-        for (const el of notchInput.querySelectorAll(".notch-chip")) {
-          const name = el.querySelector(".notch-chip-name")?.textContent || "";
-          const iconSrc = el.querySelector("img")?.getAttribute("src") || "chrome://global/skin/icons/page-portrait.svg";
-          if (name) {
-            chipMap.set(name, { name, iconSrc, tooltip: el.title || name });
-            usedChips.push(name);
+        if (!inputEl) {
+          return;
+        }
+        const chipMap = new Map(pastAttachments);
+        const chips = [];
+        const textParts = [];
+        for (const node of inputEl.childNodes) {
+          if (node.nodeType === Node.ELEMENT_NODE && node.classList?.contains("notch-chip")) {
+            const name = node.querySelector(".notch-chip-name")?.textContent || "";
+            const iconSrc =
+              node.querySelector("img")?.getAttribute("src") ||
+              "chrome://global/skin/icons/page-portrait.svg";
+            const tooltip = node.title || name;
+            if (name) {
+              const cleanName = name.replace(/^@/, "");
+              const info = { name, cleanName, iconSrc, tooltip };
+              chipMap.set(name, info);
+              chipMap.set(cleanName, { ...info, name: cleanName });
+              chips.push(info);
+              textParts.push(`@${cleanName}`);
+            }
+          } else {
+            textParts.push(node.textContent || "");
           }
         }
-        const rawPrompt = notchInput.textContent.replace(/\u200B/g, "").trim();
-        if (!rawPrompt && !usedChips.length) {
+        const rawPrompt = textParts.join("").replace(/\u200B/g, "").trim();
+        if (!rawPrompt && !chips.length) {
           return;
         }
-        if (!usedChips.length) {
-          const tab = window.gBrowser?.selectedTab;
-          const tabName = tab?.label || "Active Tab";
-          chipMap.set(tabName, {
-            name: tabName,
-            iconSrc: tab?.image || "chrome://global/skin/icons/defaultFavicon.svg",
-            tooltip: tab?.linkedBrowser?.currentURI?.spec || tabName,
-          });
-          usedChips.push(tabName);
-        }
-        const chipTokens = usedChips.map(n => `[[chip:${n}]]`).join(" ");
-        const mockMd = [
-          "[[status:Thinking…]]",
-          "[[status:Searching the web…]]",
-          "[[status:Calling tool: read_tab…]]",
-          "### Summary",
-          `Analyzed ${chipTokens} for **${rawPrompt || "your request"}** with *inline* ++formatting++ and \`code\`.`,
-          "- Supports **bold**, *italic*, ~~strike~~, and inline chips",
-          "- Supports inline math like $E = mc^2$ and $\\alpha + \\beta \\approx \\pi$",
-          "$$\\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}$$",
-        ].join("\n");
         notchMentionPopup?.hidePopup();
-        clearNotchInput();
-        renderMockResponse(mockMd, chipMap);
-        notchInput.focus();
+        inputEl.replaceChildren();
+        window.DesktopMode?.sendUserMessage?.(window, {
+          text: rawPrompt,
+          chips,
+          chipMap,
+        });
+        inputEl.focus();
       }
 
+      window.OneAgentUI = {
+        renderRichContainer,
+        renderNotchResponse: renderMockResponse,
+        hideNotchResponse() {
+          if (notchResponse) {
+            notchResponse.hidden = true;
+            notchResponse.replaceChildren();
+          }
+        },
+        createChipElement,
+        pastAttachments,
+        sendPromptFromInput,
+        openNotch,
+      };
+
       notchSendBtn?.addEventListener("click", () => {
-        sendNotchPrompt();
+        sendPromptFromInput(notchInput);
       });
+
+      function toggleOptionsMenu(anchorBtn) {
+        if (!notchMenu || !anchorBtn) {
+          return;
+        }
+        if (notchMenuChat) {
+          const inDesktop = document.documentElement.hasAttribute("desktop-mode");
+          notchMenuChat.setAttribute(
+            "label",
+            inDesktop ? "Switch to Browser" : "Switch to Chat"
+          );
+        }
+        if (notchMenu.state === "open") {
+          notchMenu.hidePopup();
+        } else {
+          notchMenu.openPopup(anchorBtn, "before_start", 0, -6, false, false);
+        }
+      }
 
       notchLeftBtn?.addEventListener("click", e => {
         e.stopPropagation();
-        if (notchMenu) {
-          if (notchMenu.state === "open") {
-            notchMenu.hidePopup();
-          } else {
-            notchMenu.openPopup(notchLeftBtn, "before_start", 0, -6, false, false);
-          }
-        }
+        toggleOptionsMenu(notchLeftBtn);
       });
+
+      desktopComposerMenuBtn?.addEventListener("click", e => {
+        e.stopPropagation();
+        toggleOptionsMenu(desktopComposerMenuBtn);
+      });
+
+      desktopComposer?.addEventListener(
+        "dragover",
+        e => {
+          if (hasDragFiles(e)) {
+            e.preventDefault();
+            e.stopPropagation();
+            e.dataTransfer.dropEffect = "copy";
+          }
+        },
+        true
+      );
+
+      desktopComposer?.addEventListener(
+        "drop",
+        e => {
+          if (!hasDragFiles(e)) {
+            return;
+          }
+          e.preventDefault();
+          e.stopPropagation();
+          if (e.dataTransfer.types.includes(TAB_DROP_TYPE)) {
+            const count = e.dataTransfer.mozItemCount || 0;
+            for (let i = 0; i < count; i++) {
+              const draggedTab = e.dataTransfer.mozGetDataAt(TAB_DROP_TYPE, i);
+              if (draggedTab) {
+                insertTabChip(draggedTab);
+              }
+            }
+          }
+          if (e.dataTransfer.files?.length) {
+            for (const file of e.dataTransfer.files) {
+              insertFileChip(file);
+            }
+          }
+          desktopChatInput?.focus();
+        },
+        true
+      );
 
       notchMenuChat?.addEventListener("command", () => {
         closeNotch();
@@ -621,7 +707,7 @@
           item.setAttribute("image", att.iconSrc);
           item.addEventListener("command", () => {
             insertMentionChip(att);
-            notchInput?.focus();
+            getActiveInput()?.focus();
           });
           notchMentionMenuPopup.appendChild(item);
         }
@@ -639,7 +725,7 @@
           );
           item.addEventListener("command", () => {
             insertTabChip(tab);
-            notchInput?.focus();
+            getActiveInput()?.focus();
           });
           notchAttachTabsPopup.appendChild(item);
         }
@@ -654,7 +740,7 @@
               for (const file of fp.files) {
                 insertFileChip(file);
               }
-              notchInput?.focus();
+              getActiveInput()?.focus();
             }
           });
         } catch (err) {
@@ -663,12 +749,13 @@
       });
 
       function applyInlineMarkdown() {
+        const targetInput = getActiveInput();
         const sel = window.getSelection();
         if (!sel || !sel.rangeCount || !sel.isCollapsed) {
           return;
         }
         const node = sel.anchorNode;
-        if (!node || node.nodeType !== Node.TEXT_NODE || !notchInput?.contains(node)) {
+        if (!node || node.nodeType !== Node.TEXT_NODE || !targetInput?.contains(node)) {
           return;
         }
         const offset = sel.anchorOffset;
@@ -721,7 +808,8 @@
       }
 
       function updateMentionAutocomplete() {
-        if (!notchMentionPopup || !notchInput || !pastAttachments.size) {
+        const targetInput = getActiveInput();
+        if (!notchMentionPopup || !targetInput || !pastAttachments.size) {
           notchMentionPopup?.hidePopup();
           return;
         }
@@ -731,7 +819,7 @@
           return;
         }
         const node = sel.anchorNode;
-        if (!node || node.nodeType !== Node.TEXT_NODE || !notchInput.contains(node)) {
+        if (!node || node.nodeType !== Node.TEXT_NODE || !targetInput.contains(node)) {
           notchMentionPopup.hidePopup();
           return;
         }
@@ -762,19 +850,21 @@
             replaceRange.setStart(node, atStart);
             replaceRange.setEnd(node, offset);
             insertMentionChip(att, replaceRange);
-            notchInput.focus();
+            targetInput.focus();
           });
           notchMentionPopup.appendChild(item);
         }
         if (notchMentionPopup.state !== "open") {
-          notchMentionPopup.openPopup(notchInput, "before_start", 0, -6, false, false);
+          notchMentionPopup.openPopup(targetInput, "before_start", 0, -6, false, false);
         }
       }
 
-      notchInput?.addEventListener("input", () => {
-        applyInlineMarkdown();
-        updateMentionAutocomplete();
-      });
+      for (const inp of [notchInput, desktopChatInput]) {
+        inp?.addEventListener("input", () => {
+          applyInlineMarkdown();
+          updateMentionAutocomplete();
+        });
+      }
 
       notchInput?.addEventListener("keydown", e => {
         if (e.key === "Escape") {
@@ -785,7 +875,19 @@
           }
         } else if (e.key === "Enter" && !e.shiftKey) {
           e.preventDefault();
-          sendNotchPrompt();
+          sendPromptFromInput(notchInput);
+        } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "u") {
+          e.preventDefault();
+          document.execCommand("underline");
+        }
+      });
+
+      desktopChatInput?.addEventListener("keydown", e => {
+        if (e.key === "Escape" && notchMentionPopup?.state === "open") {
+          notchMentionPopup.hidePopup();
+        } else if (e.key === "Enter" && !e.shiftKey) {
+          e.preventDefault();
+          sendPromptFromInput(desktopChatInput);
         } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "u") {
           e.preventDefault();
           document.execCommand("underline");
