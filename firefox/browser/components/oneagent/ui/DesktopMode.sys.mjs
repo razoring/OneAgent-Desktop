@@ -73,36 +73,11 @@ const CONTENT_BRIDGE_SCRIPT = function () {
     ).trim();
   }
 
-  function queryAllDeep(root, selector) {
-    const results = [];
-    const seen = new Set();
-    const visit = scope => {
-      if (!scope?.querySelectorAll) {
-        return;
-      }
-      try {
-        for (const match of scope.querySelectorAll(selector)) {
-          if (!seen.has(match)) {
-            seen.add(match);
-            results.push(match);
-          }
-        }
-      } catch (e) {}
-      for (const el of scope.querySelectorAll("*")) {
-        if (el.shadowRoot) {
-          visit(el.shadowRoot);
-        }
-      }
-    };
-    visit(root);
-    return results;
-  }
-
   function collectElements(doc, win) {
     refMap.clear();
     const query =
-      "a[href], button, input, textarea, select, summary, moz-checkbox, moz-toggle, moz-button, moz-input-search, [role='button'], [role='link'], [role='textbox'], [role='searchbox'], [role='tab'], [role='checkbox'], [contenteditable='true']";
-    const nodes = queryAllDeep(doc, query);
+      "a[href], button, input, textarea, select, summary, [role='button'], [role='link'], [role='textbox'], [role='searchbox'], [role='tab'], [contenteditable='true']";
+    const nodes = Array.from(doc.querySelectorAll(query));
     const list = [];
     let idx = 0;
     for (const el of nodes) {
@@ -139,17 +114,16 @@ const CONTENT_BRIDGE_SCRIPT = function () {
   function resolveTarget(doc, win, target, preferInput = false) {
     if (!target) {
       if (preferInput) {
-        return queryAllDeep(
-          doc,
+        return doc.querySelector(
           "input[type='search'], input[type='text'], input:not([type]), textarea, [contenteditable='true'], [role='searchbox'], [role='textbox']"
-        )[0];
+        );
       }
       return doc.activeElement || doc.body;
     }
     const str = String(target).trim();
     if (refMap.has(str)) {
       const el = refMap.get(str);
-      if (el && el.isConnected) {
+      if (el && doc.contains(el)) {
         return el;
       }
     }
@@ -160,7 +134,7 @@ const CONTENT_BRIDGE_SCRIPT = function () {
       }
     }
     try {
-      const bySel = queryAllDeep(doc, str)[0];
+      const bySel = doc.querySelector(str);
       if (bySel) {
         return bySel;
       }
@@ -168,13 +142,15 @@ const CONTENT_BRIDGE_SCRIPT = function () {
 
     const needle = str.toLowerCase();
     const pool = preferInput
-      ? queryAllDeep(
-          doc,
-          "input, textarea, moz-input-search, [contenteditable='true'], [role='textbox'], [role='searchbox']"
+      ? Array.from(
+          doc.querySelectorAll(
+            "input, textarea, [contenteditable='true'], [role='textbox'], [role='searchbox']"
+          )
         )
-      : queryAllDeep(
-          doc,
-          "a, button, input, textarea, select, summary, moz-checkbox, moz-toggle, moz-button, [role='button'], [role='link'], [role='tab'], [role='checkbox'], [contenteditable='true'], h1, h2, h3"
+      : Array.from(
+          doc.querySelectorAll(
+            "a, button, input, textarea, select, summary, [role='button'], [role='link'], [role='tab'], [contenteditable='true'], h1, h2, h3"
+          )
         );
     for (const el of pool) {
       const hay = `${getLabel(el)} ${el.name || ""} ${el.id || ""}`.toLowerCase();
@@ -1084,10 +1060,8 @@ export class DesktopMode {
     if (!browser?.messageManager) {
       return;
     }
-    const wgp = browser.browsingContext?.currentWindowGlobal || null;
-    if (!browser._oneAgentBridgeLoaded || browser._oneAgentBridgeWGP !== wgp) {
+    if (!browser._oneAgentBridgeLoaded) {
       browser._oneAgentBridgeLoaded = true;
-      browser._oneAgentBridgeWGP = wgp;
       const src = `data:application/javascript;charset=utf-8,${encodeURIComponent(
         `(${CONTENT_BRIDGE_SCRIPT.toString()})()`
       )}`;
@@ -1718,26 +1692,6 @@ export class DesktopMode {
         },
       },
       prefs: {
-        search: query => {
-          const terms = String(query || "")
-            .toLowerCase()
-            .split(/\s+/)
-            .filter(Boolean);
-          const allNames = Services.prefs.getChildList("");
-          const out = [];
-          for (const name of allNames) {
-            const lower = name.toLowerCase();
-            if (!terms.every(t => lower.includes(t))) {
-              continue;
-            }
-            out.push({ name, value: browserAPI.prefs.get(name) });
-            if (out.length >= 30) {
-              break;
-            }
-          }
-          logs.push({ action: `browser.prefs.search(${JSON.stringify(query)})`, count: out.length });
-          return out;
-        },
         get: name => {
           const t = Services.prefs.getPrefType(name);
           if (t === Services.prefs.PREF_BOOL) {
@@ -1751,18 +1705,7 @@ export class DesktopMode {
           }
           return null;
         },
-        set: async (name, value, brief) => {
-          const coords = this._getChromeCoords(win, "#nav-bar, #appbar-container");
-          await stepCursor(
-            {
-              ...coords,
-              cursor: "pointer",
-              brief: brief || `Setting ${name} = ${value}…`,
-              badge: "prefs",
-              clicking: true,
-            },
-            420
-          );
+        set: (name, value) => {
           if (typeof value === "boolean") {
             Services.prefs.setBoolPref(name, value);
           } else if (typeof value === "number") {
@@ -1973,16 +1916,8 @@ export class DesktopMode {
       stageHost.appendChild(stageFrame);
     }
     const thread = doc.getElementById("desktop-chat-thread");
-    const emptyEl = doc.getElementById("desktop-chat-empty");
     if (thread) {
-      for (const child of Array.from(thread.children)) {
-        if (child !== emptyEl) {
-          child.remove();
-        }
-      }
-    }
-    if (emptyEl) {
-      emptyEl.hidden = false;
+      thread.replaceChildren();
     }
     win.OneAgentUI?.hideNotchResponse?.();
   }
@@ -2025,10 +1960,6 @@ export class DesktopMode {
   static _createTurnDOM(win, turn) {
     const doc = win.document;
     const thread = doc.getElementById("desktop-chat-thread");
-    const emptyEl = doc.getElementById("desktop-chat-empty");
-    if (emptyEl) {
-      emptyEl.hidden = true;
-    }
     if (!thread) {
       return {};
     }
@@ -2054,7 +1985,7 @@ export class DesktopMode {
 
     const thinkDetails = doc.createElement("details");
     thinkDetails.className = "desktop-collapsible";
-    thinkDetails.open = true;
+    thinkDetails.open = false;
     const thinkSummary = doc.createElement("summary");
     thinkSummary.className = "desktop-collapsible-summary";
     const thinkLabel = doc.createElement("span");
@@ -2082,9 +2013,7 @@ export class DesktopMode {
     browserChevron.src = "chrome://global/skin/icons/arrow-down-12.svg";
     browserSummary.append(browserLabel, browserChevron);
     const browserSlot = doc.createElement("div");
-    const browserIOList = doc.createElement("div");
-    browserIOList.className = "desktop-collapsible-body";
-    browserDetails.append(browserSummary, browserSlot, browserIOList);
+    browserDetails.append(browserSummary, browserSlot);
 
     const finalWrap = doc.createElement("div");
     finalWrap.hidden = true;
@@ -2139,7 +2068,6 @@ export class DesktopMode {
       browserDetails,
       browserLabel,
       browserSlot,
-      browserIOList,
       finalWrap,
       finalContent,
     };
@@ -2158,6 +2086,9 @@ export class DesktopMode {
     const doc = win.document;
     const dom = turn.dom;
     if (dom) {
+      if (dom.thinkDetails) {
+        dom.thinkDetails.hidden = Boolean(turn.thinkingDone && !turn.thinkingText?.trim());
+      }
       if (dom.thinkLabel) {
         if (turn.thinkingDone) {
           dom.thinkLabel.textContent = `Thought for ${Math.max(1, turn.thinkingSeconds)}s`;
@@ -2176,6 +2107,7 @@ export class DesktopMode {
         const stageFrame = doc.getElementById("desktop-operator-frame");
         if (stageFrame && dom.browserSlot && !dom.browserSlot.contains(stageFrame)) {
           dom.browserSlot.appendChild(stageFrame);
+          this._renderStreamTick(win);
         }
         if (dom.browserLabel) {
           dom.browserLabel.textContent = "Browser";
@@ -2193,33 +2125,6 @@ export class DesktopMode {
         }
         if (liveBtn) {
           liveBtn.textContent = turn.browserRunning ? "● LIVE" : "DONE";
-        }
-        if (dom.browserIOList && dom.browserIOList._renderedCount !== turn.browserSteps.length) {
-          dom.browserIOList._renderedCount = turn.browserSteps.length;
-          dom.browserIOList.replaceChildren();
-          for (const st of turn.browserSteps) {
-            const inBox = doc.createElement("div");
-            inBox.className = "desktop-tool-io";
-            const inLbl = doc.createElement("div");
-            inLbl.className = "desktop-tool-io-label";
-            inLbl.textContent = "Input";
-            const inBody = doc.createElement("div");
-            inBody.className = "desktop-tool-io-content chat-rich-text";
-            inBody.textContent = st.input;
-            inBox.append(inLbl, inBody);
-
-            const outBox = doc.createElement("div");
-            outBox.className = "desktop-tool-io";
-            const outLbl = doc.createElement("div");
-            outLbl.className = "desktop-tool-io-label";
-            outLbl.textContent = "Output";
-            const outBody = doc.createElement("div");
-            outBody.className = "desktop-tool-io-content chat-rich-text";
-            outBody.textContent = st.output || "Running…";
-            outBox.append(outLbl, outBody);
-
-            dom.browserIOList.append(inBox, outBox);
-          }
         }
       }
 
@@ -2270,40 +2175,24 @@ export class DesktopMode {
 
   static _buildSystemPrompt(contextSnapshot) {
     return [
-      `You are OneAgent (powered by ${OLLAMA_MODEL}), integrated directly inside the Firefox browser with FULL privileged access.`,
-      `You CAN control ANY aspect of Firefox and ANY webpage (including internal about:settings / about:preferences pages and live Firefox preferences) by writing a fenced \`\`\`browser JavaScript block (do NOT use JSON tool calls or MCP schemas).`,
-      `IMPORTANT: Never say "I cannot change settings" or leave your final response empty after thinking. Always emit the \`\`\`browser block in your visible output.`,
-      ``,
-      `Available async JS globals inside \`\`\`browser ... \`\`\`:`,
-      `- await browser.navigate(url, brief?) — navigates active tab (supports web URLs like "https://www.youtube.com" or internal URLs like "about:settings", "about:preferences")`,
-      `- await browser.back() / await browser.forward() / await browser.reload()`,
-      `- await browser.tabs.list() / await browser.tabs.open(url, { active: true }) / await browser.tabs.switch(indexOrTitle) / await browser.tabs.close(indexOrTitle) / await browser.tabs.pin(indexOrTitle, true) / await browser.tabs.duplicate(indexOrTitle) / await browser.tabs.mute(indexOrTitle)`,
-      `- await browser.sidebar.open("bookmarks" | "history" | "tabs") / await browser.sidebar.close() / await browser.sidebar.toggle(panel?) / await browser.sidebar.verticalTabs(enabled?)`,
-      `- await browser.appbar.open(url?) / await browser.appbar.close() / await browser.appbar.toggleMobile()`,
-      `- await browser.zoom.in() / await browser.zoom.out() / await browser.zoom.reset() / await browser.zoom.set(1.25)`,
-      `- await browser.find(text) / await browser.theme.set("dark" | "light" | "system")`,
-      `- browser.prefs.search(keyword) / browser.prefs.get(name) / await browser.prefs.set(name, value, brief?) / browser.prefs.reset(name)`,
-      `  (Key prefs: "browser.appbar.enabled", "sidebar.verticalTabs", "browser.appbar.warnOnClose")`,
-      `- await browser.clickChrome(idOrLabel, brief?) / await browser.window.fullscreen(enabled?)`,
-      `- await browser.chrome(({ window, document, gBrowser, SidebarController, AppbarController, Services }) => { ... }, brief?)`,
-      `- await page.observe() / await page.read() / await page.click(refOrSelectorOrText, brief?) / await page.type(refOrSelectorOrText, text, { submit: true }) / await page.scroll("down" | "up" | "top" | "bottom") / await page.hover(target) / await page.eval(code)`,
-      `- await cursor.move(xPct, yPct, { cursor, brief, badge }) / await cursor.say(brief)`,
-      ``,
-      `Examples:`,
-      `User: "navigate to youtube"`,
-      `\`\`\`browser`,
-      `await browser.navigate("https://www.youtube.com");`,
-      `\`\`\``,
-      `User: "disable the appbar in settings"`,
-      `\`\`\`browser`,
-      `await browser.navigate("about:settings");`,
-      `await page.click("#appbarEnabled", "Disabling Appbar in Firefox Settings");`,
-      `// or: await browser.prefs.set("browser.appbar.enabled", false);`,
-      `\`\`\``,
-      ``,
-      `Rules:`,
-      `1. Always emit the \`\`\`browser block directly in your output (OUTSIDE thinking) whenever browser inspection/action is needed, then stop immediately after \`\`\` to receive the live result.`,
-      `2. Once execution returns (or if no browser action is needed), write a clear Markdown response (supports LaTeX $...$ / $$...$$ and inline [[chip:Name]] tokens). Start with a concise 1-2 sentence summary.`,
+      `You are OneAgent (powered by ${OLLAMA_MODEL}), integrated directly inside the Firefox browser.`,
+      `You can control ANY aspect of the browser and active webpage programmatically by writing a fenced \`\`\`browser JavaScript block (do NOT use JSON tool calls or MCP schemas).`,
+      `When a user request involves opening/switching/closing/pinning tabs, navigating to a URL, clicking/typing/scrolling on a webpage, reading page content, toggling sidebars (bookmarks/history/vertical tabs), opening the Appbar, zooming, searching on page, changing theme/preferences, or any browser interaction:`,
+      `1. First think briefly about the plan.`,
+      `2. Output a single \`\`\`browser ... \`\`\` async JS block using the provided globals:`,
+      `   - await browser.navigate(url, brief?)`,
+      `   - await browser.back() / await browser.forward() / await browser.reload()`,
+      `   - await browser.tabs.list() / await browser.tabs.open(url, { active: true }) / await browser.tabs.switch(indexOrTitle) / await browser.tabs.close(indexOrTitle) / await browser.tabs.pin(indexOrTitle, true) / await browser.tabs.duplicate(indexOrTitle) / await browser.tabs.mute(indexOrTitle)`,
+      `   - await browser.sidebar.open("bookmarks" | "history" | "tabs") / await browser.sidebar.close() / await browser.sidebar.toggle(panel?) / await browser.sidebar.verticalTabs(enabled?)`,
+      `   - await browser.appbar.open(url?) / await browser.appbar.close() / await browser.appbar.toggleMobile()`,
+      `   - await browser.zoom.in() / await browser.zoom.out() / await browser.zoom.reset() / await browser.zoom.set(1.25)`,
+      `   - await browser.find(text) / await browser.theme.set("dark" | "light" | "system") / browser.prefs.get(name) / browser.prefs.set(name, value)`,
+      `   - await browser.clickChrome(idOrLabel, brief?) / await browser.window.fullscreen(enabled?)`,
+      `   - await browser.chrome(({ window, document, gBrowser, SidebarController, AppbarController, Services }) => { ... }, brief?)`,
+      `   - await page.observe() / await page.read() / await page.click(refOrSelectorOrText, brief?) / await page.type(refOrSelectorOrText, text, { submit: true }) / await page.scroll("down" | "up" | "top" | "bottom") / await page.hover(target) / await page.eval(codeOrFn)`,
+      `   - await cursor.move(xPct, yPct, { cursor, brief, badge }) / await cursor.say(brief)`,
+      `3. Stop immediately after the closing \`\`\` of the \`\`\`browser block so the browser can execute it and return the live result.`,
+      `4. Once the browser action result is returned (or if no browser action is needed), write a clear, helpful Markdown response (supports LaTeX $...$ / $$...$$ and inline [[chip:Name]] tokens). Start your final response with a concise 1-2 sentence summary paragraph before any deeper details.`,
       ``,
       `Current Browser Snapshot:`,
       JSON.stringify(contextSnapshot),
@@ -2482,7 +2371,8 @@ export class DesktopMode {
             turn.thinkingText = [prevThinking, combinedRoundThink].filter(Boolean).join("\n\n");
             turn.thinkingSeconds = Math.max(1, Math.round((Date.now() - thinkStart) / 1000));
 
-            const openFenceIdx = cleaned.search(/```browser/i);
+            const openFenceIdx = cleaned.search(/```(?:browser|js|javascript)/i);
+            const partialFence = /`{1,3}[a-z]*$/i.test(cleaned);
             if (openFenceIdx !== -1) {
               const preCommentary = cleaned.slice(0, openFenceIdx).trim();
               if (preCommentary && !turn.thinkingText.includes(preCommentary)) {
@@ -2490,9 +2380,10 @@ export class DesktopMode {
               }
               turn.browserUsed = true;
               turn.browserRunning = true;
+              turn.finalText = "";
               turn.statusText = "Browsing…";
               // Gate rule: do not append to finalText once browser is called
-            } else if (!turn.browserRunning) {
+            } else if (!turn.browserRunning && !partialFence) {
               turn.finalText = cleaned;
               turn.statusText = cleaned ? "Responding…" : "Thinking…";
             }
@@ -2503,20 +2394,15 @@ export class DesktopMode {
         roundThinking = streamRes.thinking;
         roundContent = streamRes.content;
         const cleanedContent = roundContent.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
-        if (!cleanedContent && !forceFinal && maxLoops > 0) {
-          state.chat.messages.push({
-            role: "user",
-            content:
-              "Your previous response had no visible output after thinking. Now output either the fenced ```browser JavaScript block to perform the action, or your response directly.",
-          });
-          continue;
-        }
         const browserBlock = forceFinal ? null : this._extractBrowserBlock(cleanedContent);
 
         if (!browserBlock) {
+          const strippedFinal = cleanedContent
+            .replace(/```(?:browser|js|javascript)\s*\n[\s\S]*?```/gi, "")
+            .trim();
           turn.thinkingDone = true;
           turn.browserRunning = false;
-          turn.finalText = cleanedContent || roundContent || "Done.";
+          turn.finalText = strippedFinal || cleanedContent || roundContent || "Done.";
           turn.conciseText = this._makeConciseResponse(turn.finalText);
           state.chat.messages.push({
             role: "assistant",
@@ -2531,9 +2417,6 @@ export class DesktopMode {
         turn.finalText = "";
         const stepRecord = { input: browserBlock.code, output: "Executing in browser…" };
         turn.browserSteps.push(stepRecord);
-        if (turn.dom?.browserIOList) {
-          turn.dom.browserIOList._renderedCount = -1;
-        }
         turn.statusText = "Browser: executing actions…";
         this._syncTurnUI(win, turn);
 
@@ -2555,9 +2438,6 @@ export class DesktopMode {
         this._hideCursor(win);
 
         stepRecord.output = JSON.stringify(execResult, null, 2);
-        if (turn.dom?.browserIOList) {
-          turn.dom.browserIOList._renderedCount = -1;
-        }
         turn.browserRunning = false;
         turn.browserProgress = 100;
         turn.statusText = "Synthesizing response…";

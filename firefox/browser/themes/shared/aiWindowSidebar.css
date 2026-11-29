@@ -10,6 +10,7 @@
 
 /* Hide AI window sidebar on about:newtab, about:home, firstrun, and AI Window URL */
 :root[hide-ai-sidebar] {
+
   #ai-window-box,
   #ai-window-splitter {
     display: none;
@@ -38,7 +39,7 @@
 }
 
 /* adjust splitter negative margin when the smartwindow sidebar is on the left */
-#sidebar-container[sidebar-positionend] ~ #ai-window-splitter {
+#sidebar-container[sidebar-positionend]~#ai-window-splitter {
   margin-inline: calc(-1 * var(--space-medium)) 0;
 }
 
@@ -72,8 +73,8 @@
     background-color: var(--toolbarbutton-active-background, color-mix(in srgb, currentColor 16%, transparent)) !important;
   }
 
-  > .toolbarbutton-icon,
-  > .toolbarbutton-text {
+  >.toolbarbutton-icon,
+  >.toolbarbutton-text {
     background: none !important;
     padding: 0 !important;
     margin: 0 !important;
@@ -81,12 +82,12 @@
     box-shadow: none !important;
   }
 
-  > .toolbarbutton-icon {
+  >.toolbarbutton-icon {
     width: 14px !important;
     height: 14px !important;
   }
 
-  > .toolbarbutton-text {
+  >.toolbarbutton-text {
     display: flex !important;
     font-size: 12px;
     font-weight: 500;
@@ -95,6 +96,7 @@
 }
 
 :root[desktop-mode="true"] {
+
   /* Keep the entire browser running in place without display:none so no layout
    * or state is lost and its full dimensions remain intact for PiP streaming.
    * Only visually hide the toolbar controls behind the titlebar strip. */
@@ -129,12 +131,12 @@
     border: none !important;
   }
 
-  #nav-bar > .titlebar-buttonbox-container,
-  #nav-bar > .titlebar-buttonbox-container *,
-  #titlebar-header > .titlebar-buttonbox-container,
-  #titlebar-header > .titlebar-buttonbox-container *,
-  #navigator-toolbox:not([tabs-hidden]) #TabsToolbar > .titlebar-buttonbox-container,
-  #navigator-toolbox:not([tabs-hidden]) #TabsToolbar > .titlebar-buttonbox-container * {
+  #nav-bar>.titlebar-buttonbox-container,
+  #nav-bar>.titlebar-buttonbox-container *,
+  #titlebar-header>.titlebar-buttonbox-container,
+  #titlebar-header>.titlebar-buttonbox-container *,
+  #navigator-toolbox:not([tabs-hidden]) #TabsToolbar>.titlebar-buttonbox-container,
+  #navigator-toolbox:not([tabs-hidden]) #TabsToolbar>.titlebar-buttonbox-container * {
     visibility: visible !important;
     pointer-events: auto !important;
     -moz-window-dragging: no-drag;
@@ -144,7 +146,7 @@
     position: relative;
   }
 
-  #browser > *:not(#desktop-mode-canvas) {
+  #browser>*:not(#desktop-mode-canvas) {
     pointer-events: none !important;
   }
 
@@ -167,6 +169,10 @@
 }
 
 :root[desktop-capturing="true"] #browser-notch-dots {
+  display: none !important;
+}
+
+#desktop-mode-canvas [hidden] {
   display: none !important;
 }
 
@@ -241,10 +247,10 @@
   background-color: var(--toolbarbutton-hover-background, color-mix(in srgb, currentColor 10%, transparent));
 }
 
-.desktop-icon-btn > img,
-.desktop-new-chat-btn > img,
-.desktop-header-pill-btn > img,
-#desktop-chat-model-btn > img {
+.desktop-icon-btn>img,
+.desktop-new-chat-btn>img,
+.desktop-header-pill-btn>img,
+#desktop-chat-model-btn>img {
   width: 14px;
   height: 14px;
   fill: currentColor;
@@ -376,7 +382,7 @@
   overflow: hidden;
 }
 
-#desktop-chat-sidebar[collapsed="true"] + #desktop-chat-main {
+#desktop-chat-sidebar[collapsed="true"]+#desktop-chat-main {
   margin-inline-start: var(--space-small, 6px);
 }
 
@@ -503,7 +509,7 @@
   gap: 6px;
 }
 
-.desktop-browser-tool > .desktop-collapsible-body {
+.desktop-browser-tool>.desktop-collapsible-body {
   max-height: 180px;
   overflow-y: auto;
   scrollbar-width: thin;
@@ -589,6 +595,7 @@
     transform: scale(0.4);
     opacity: 1;
   }
+
   100% {
     transform: scale(1.75);
     opacity: 0;
@@ -856,4 +863,3 @@
   mask-image: linear-gradient(black, black), linear-gradient(black, black);
   mask-size: 100% 100%, 8px 8px;
 }
-
