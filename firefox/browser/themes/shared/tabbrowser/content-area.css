@@ -238,6 +238,9 @@
     gap: 4px;
     z-index: 3;
     pointer-events: none;
+    opacity: 0;
+    visibility: hidden;
+    transition: opacity 160ms ease, visibility 0s linear 160ms;
   }
 
   .notch-chip {
@@ -303,6 +306,9 @@
 
   #tabbrowser-tabbox[notch-open="true"] #notch-pill-content {
     pointer-events: auto;
+    opacity: 1;
+    visibility: visible;
+    transition: opacity 200ms ease 140ms, visibility 0s;
   }
 
   #notch-left-btn {

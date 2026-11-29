@@ -360,6 +360,8 @@ export class DesktopMode {
         embedCapturing: false,
         demoTimer: null,
         cmdSeq: 0,
+        agentTab: null,
+        mentionedTabs: new Set(),
         chat: {
           title: "New chat",
           messages: [],
@@ -441,6 +443,9 @@ export class DesktopMode {
             this.stopAgent(win);
           }
         });
+      win.gBrowser?.tabContainer?.addEventListener("TabSelect", () => {
+        this._syncCursorOverlays(win);
+      });
     }
     const doc = win.document;
     this._ensureCursorDOM(doc.getElementById("browser-agent-cursor"), doc);
@@ -946,15 +951,29 @@ export class DesktopMode {
     el.appendChild(brief);
   }
 
+  static _getAgentTab(win) {
+    const state = this._getState(win);
+    const t = state.agentTab;
+    if (t && !t.closing && t.parentNode) {
+      return t;
+    }
+    return win.gBrowser?.selectedTab || null;
+  }
+
+  static _getAgentBrowser(win) {
+    return this._getAgentTab(win)?.linkedBrowser || null;
+  }
+
   static _syncCursorOverlays(win) {
     const state = this._getState(win);
     const cs = state.cursorState;
+    const onAgentTab = !state.agentTab || win.gBrowser?.selectedTab === state.agentTab;
     const pipDoc =
       state.pipWindow && !state.pipWindow.closed ? state.pipWindow.document : null;
     const targets = [
-      [win.document, "browser-agent-cursor", cs.active && !state.active],
-      [win.document, "desktop-operator-cursor", state.active && cs.active],
-      [pipDoc, "pip-agent-cursor", Boolean(pipDoc && cs.active)],
+      [win.document, "browser-agent-cursor", cs.active && !state.active && onAgentTab],
+      [win.document, "desktop-operator-cursor", state.active && cs.active && onAgentTab],
+      [pipDoc, "pip-agent-cursor", Boolean(pipDoc && cs.active && onAgentTab)],
     ];
     const numX = parseFloat(cs.x) || 48;
     const numY = parseFloat(cs.y) || 22;
@@ -1037,7 +1056,7 @@ export class DesktopMode {
   }
 
   static _mapContentToWindowCoords(win, metrics) {
-    const browser = win.gBrowser?.selectedBrowser;
+    const browser = this._getAgentBrowser(win) || win.gBrowser?.selectedBrowser;
     const winW = Math.max(1, win.innerWidth);
     const winH = Math.max(1, win.innerHeight);
     const bRect = browser?.getBoundingClientRect() || {
@@ -1071,7 +1090,7 @@ export class DesktopMode {
 
   static _sendContentCommand(win, cmd, args = {}, timeoutMs = 3500) {
     const state = this._getState(win);
-    const browser = win.gBrowser?.selectedBrowser;
+    const browser = this._getAgentBrowser(win);
     if (!browser?.messageManager) {
       return Promise.resolve({ ok: false, error: "No active browser tab" });
     }
@@ -1117,19 +1136,21 @@ export class DesktopMode {
 
   static async _collectBrowserContext(win) {
     const gBrowser = win.gBrowser;
+    const agentTab = this._getAgentTab(win);
     const tabs = Array.from(gBrowser?.tabs || []).map((t, index) => ({
       index,
       title: t.label || "",
       url: t.linkedBrowser?.currentURI?.spec || "",
       active: t === gBrowser.selectedTab,
+      agentTarget: t === agentTab,
       pinned: Boolean(t.pinned),
     }));
     const obsRes = await this._sendContentCommand(win, "observe", {}, 1800);
     const page = obsRes?.ok
       ? obsRes.result
       : {
-          url: gBrowser?.selectedBrowser?.currentURI?.spec || "",
-          title: gBrowser?.selectedTab?.label || "",
+          url: agentTab?.linkedBrowser?.currentURI?.spec || "",
+          title: agentTab?.label || "",
           text: "",
           elements: [],
         };
@@ -1220,7 +1241,17 @@ export class DesktopMode {
         logs.push({ action: "page.observe", result: { url: out.url, title: out.title, count: out.elements?.length || 0 } });
         return out;
       },
-      read: async () => {
+      read: async brief => {
+        const c = this._mapContentToWindowCoords(win, { cx: 400, cy: 240, viewW: 800, viewH: 600 });
+        await stepCursor(
+          {
+            ...c,
+            cursor: "default",
+            brief: brief || `Reading "${this._getAgentTab(win)?.label || "active tab"}"…`,
+            badge: "read",
+          },
+          580
+        );
         const res = await this._sendContentCommand(win, "observe");
         const out = res.ok ? { url: res.result.url, title: res.result.title, text: res.result.text } : { error: res.error };
         logs.push({ action: "page.read", result: { url: out.url, title: out.title } });
@@ -1241,7 +1272,7 @@ export class DesktopMode {
           480
         );
         const res = await this._sendContentCommand(win, "click", { target });
-        await this._waitForTabReady(win, win.gBrowser?.selectedBrowser, 1600);
+        await this._waitForTabReady(win, this._getAgentBrowser(win), 1600);
         logs.push({ action: `page.click(${JSON.stringify(target)})`, ok: res.ok, label });
         return res.ok ? res.result : { error: res.error };
       },
@@ -1269,7 +1300,7 @@ export class DesktopMode {
           clear: opts.clear !== false,
         });
         if (opts.submit) {
-          await this._waitForTabReady(win, win.gBrowser?.selectedBrowser, 2400);
+          await this._waitForTabReady(win, this._getAgentBrowser(win), 2400);
         }
         logs.push({ action: `page.type(${JSON.stringify(target)}, ${JSON.stringify(text)})`, ok: res.ok });
         return res.ok ? res.result : { error: res.error };
@@ -1332,6 +1363,39 @@ export class DesktopMode {
         const fullUrl = /^https?:\/\/|^about:|^chrome:|^file:/i.test(String(url))
           ? String(url)
           : `https://${url}`;
+        const norm = u => String(u || "").replace(/\/+$/, "").toLowerCase();
+        const openMatch = Array.from(win.gBrowser?.tabs || []).find(tab => {
+          const spec = tab.linkedBrowser?.currentURI?.spec || "";
+          return norm(spec) === norm(fullUrl);
+        });
+        if (openMatch && (openMatch !== this._getAgentTab(win) || state.mentionedTabs?.has(openMatch))) {
+          state.agentTab = openMatch;
+          this._syncCursorOverlays(win);
+          const centerCoords = this._mapContentToWindowCoords(win, {
+            cx: 400,
+            cy: 240,
+            viewW: 800,
+            viewH: 600,
+          });
+          await stepCursor(
+            {
+              ...centerCoords,
+              cursor: "default",
+              brief: brief || `Inspecting open tab "${openMatch.label}"…`,
+              badge: "read",
+            },
+            620
+          );
+          const obs = await this._sendContentCommand(win, "observe");
+          const info = {
+            url: openMatch.linkedBrowser?.currentURI?.spec || fullUrl,
+            title: openMatch.label || obs.result?.title || "",
+            text: obs.result?.text || "",
+            alreadyOpen: true,
+          };
+          logs.push({ action: `browser.tabs.target(${JSON.stringify(openMatch.label)})`, result: { url: info.url, title: info.title } });
+          return info;
+        }
         const coords = this._getChromeCoords(win, "#urlbar-input, #urlbar");
         await stepCursor(
           {
@@ -1343,7 +1407,8 @@ export class DesktopMode {
           },
           680
         );
-        const b = win.gBrowser?.selectedBrowser;
+        const t = this._getAgentTab(win);
+        const b = t?.linkedBrowser;
         if (b) {
           b.fixupAndLoadURIString(fullUrl, {
             triggeringPrincipal: Services.scriptSecurityManager.getSystemPrincipal(),
@@ -1368,7 +1433,7 @@ export class DesktopMode {
         const obs = await this._sendContentCommand(win, "observe");
         const info = {
           url: b?.currentURI?.spec || fullUrl,
-          title: win.gBrowser?.selectedTab?.label || obs.result?.title || "",
+          title: t?.label || obs.result?.title || "",
         };
         logs.push({ action: `browser.navigate(${JSON.stringify(fullUrl)})`, result: info });
         return info;
@@ -1376,24 +1441,29 @@ export class DesktopMode {
       back: async brief => {
         const coords = this._getChromeCoords(win, "#back-button");
         await stepCursor({ ...coords, cursor: "pointer", brief: brief || "Going back in tab history…", badge: "back", clicking: true });
-        win.gBrowser?.goBack();
-        await this._waitForTabReady(win, win.gBrowser?.selectedBrowser, 2000);
+        const b = this._getAgentBrowser(win);
+        b?.goBack?.();
+        await this._waitForTabReady(win, b, 2000);
         logs.push({ action: "browser.back()" });
-        return { url: win.gBrowser?.selectedBrowser?.currentURI?.spec };
+        return { url: b?.currentURI?.spec };
       },
       forward: async brief => {
         const coords = this._getChromeCoords(win, "#forward-button");
         await stepCursor({ ...coords, cursor: "pointer", brief: brief || "Going forward in tab history…", badge: "forward", clicking: true });
-        win.gBrowser?.goForward();
-        await this._waitForTabReady(win, win.gBrowser?.selectedBrowser, 2000);
+        const b = this._getAgentBrowser(win);
+        b?.goForward?.();
+        await this._waitForTabReady(win, b, 2000);
         logs.push({ action: "browser.forward()" });
-        return { url: win.gBrowser?.selectedBrowser?.currentURI?.spec };
+        return { url: b?.currentURI?.spec };
       },
       reload: async brief => {
         const coords = this._getChromeCoords(win, "#reload-button");
         await stepCursor({ ...coords, cursor: "pointer", brief: brief || "Reloading active tab…", badge: "reload", clicking: true });
-        win.gBrowser?.reload();
-        await this._waitForTabReady(win, win.gBrowser?.selectedBrowser, 2400);
+        const t = this._getAgentTab(win);
+        if (t) {
+          win.gBrowser?.reloadTab(t);
+        }
+        await this._waitForTabReady(win, t?.linkedBrowser, 2400);
         logs.push({ action: "browser.reload()" });
         return { reloaded: true };
       },
@@ -1427,9 +1497,11 @@ export class DesktopMode {
           const tab = win.gBrowser.addTrustedTab(fullUrl, {
             inBackground: opts.active === false,
           });
+          state.agentTab = tab;
           if (opts.active !== false) {
             win.gBrowser.selectedTab = tab;
           }
+          this._syncCursorOverlays(win);
           await this._waitForTabReady(win, tab.linkedBrowser, 3500);
           const res = {
             index: Array.from(win.gBrowser.tabs).indexOf(tab),
@@ -1438,6 +1510,30 @@ export class DesktopMode {
           };
           logs.push({ action: `browser.tabs.open(${JSON.stringify(fullUrl)})`, result: res });
           return res;
+        },
+        target: async (target, brief) => {
+          const tab = resolveTab(target);
+          if (tab) {
+            state.agentTab = tab;
+            this._syncCursorOverlays(win);
+            const c = this._mapContentToWindowCoords(win, {
+              cx: 400,
+              cy: 240,
+              viewW: 800,
+              viewH: 600,
+            });
+            await stepCursor(
+              {
+                ...c,
+                cursor: "default",
+                brief: brief || `Inspecting "${tab.label}"…`,
+                badge: "tab",
+              },
+              600
+            );
+          }
+          logs.push({ action: `browser.tabs.target(${JSON.stringify(target)})`, title: tab?.label });
+          return { title: tab?.label, url: tab?.linkedBrowser?.currentURI?.spec };
         },
         switch: async (target, brief) => {
           const tab = resolveTab(target);
@@ -1450,8 +1546,10 @@ export class DesktopMode {
               badge: "tab",
               clicking: true,
             });
+            state.agentTab = tab;
             win.gBrowser.selectedTab = tab;
             state.chromeDirty = true;
+            this._syncCursorOverlays(win);
           }
           logs.push({ action: `browser.tabs.switch(${JSON.stringify(target)})`, title: tab?.label });
           return { title: tab?.label, url: tab?.linkedBrowser?.currentURI?.spec };
@@ -1469,7 +1567,11 @@ export class DesktopMode {
               clicking: true,
             });
             win.gBrowser.removeTab(tab);
+            if (state.agentTab === tab) {
+              state.agentTab = win.gBrowser?.selectedTab || null;
+            }
             state.chromeDirty = true;
+            this._syncCursorOverlays(win);
           }
           logs.push({ action: `browser.tabs.close(${JSON.stringify(target)})`, closed: label });
           return { closed: label };
@@ -1891,6 +1993,8 @@ export class DesktopMode {
       state.chat.abortController = null;
     }
     state.chat.running = false;
+    state.agentTab = null;
+    state.mentionedTabs?.clear();
     this._hideCursor(win);
     this._syncRunningStateUI(win);
   }
@@ -2182,7 +2286,8 @@ export class DesktopMode {
       `2. Output a single \`\`\`browser ... \`\`\` async JS block using the provided globals:`,
       `   - await browser.navigate(url, brief?)`,
       `   - await browser.back() / await browser.forward() / await browser.reload()`,
-      `   - await browser.tabs.list() / await browser.tabs.open(url, { active: true }) / await browser.tabs.switch(indexOrTitle) / await browser.tabs.close(indexOrTitle) / await browser.tabs.pin(indexOrTitle, true) / await browser.tabs.duplicate(indexOrTitle) / await browser.tabs.mute(indexOrTitle)`,
+      `   - await browser.tabs.list() / await browser.tabs.target(indexOrTitle) / await browser.tabs.open(url, { active: false }) / await browser.tabs.switch(indexOrTitle) / await browser.tabs.close(indexOrTitle) / await browser.tabs.pin(indexOrTitle, true)`,
+      `   - IMPORTANT: Check Current Browser Snapshot "tabs" FIRST. If a tab matching the request or @mentioned item already exists in "tabs", do NOT overwrite the user's active tab with browser.navigate(url)! Use await browser.tabs.target(indexOrTitle) to inspect/work on it in the background (leaving the user on their current tab) or await browser.tabs.switch(indexOrTitle) only if asked to switch tabs, then call page.read() / page.observe().`,
       `   - await browser.sidebar.open("bookmarks" | "history" | "tabs") / await browser.sidebar.close() / await browser.sidebar.toggle(panel?) / await browser.sidebar.verticalTabs(enabled?)`,
       `   - await browser.appbar.open(url?) / await browser.appbar.close() / await browser.appbar.toggleMobile()`,
       `   - await browser.zoom.in() / await browser.zoom.out() / await browser.zoom.reset() / await browser.zoom.set(1.25)`,
@@ -2294,7 +2399,33 @@ export class DesktopMode {
       }
     }
 
+    const allTabs = Array.from(win.gBrowser?.tabs || []);
+    const matchedTabs = new Set();
+    const chipLines = [];
+    for (const c of chips) {
+      const clean = String(c.cleanName || c.name || "").replace(/^@/, "").toLowerCase();
+      const tip = String(c.tooltip || "").toLowerCase();
+      const match = allTabs.find(t => {
+        const spec = (t.linkedBrowser?.currentURI?.spec || "").toLowerCase();
+        const label = (t.label || "").toLowerCase();
+        return (tip && spec === tip) || (clean && (label === clean || label.includes(clean)));
+      });
+      if (match) {
+        matchedTabs.add(match);
+        const idx = allTabs.indexOf(match);
+        chipLines.push(
+          `Existing Open Tab #${idx}: title="${match.label}", url="${match.linkedBrowser?.currentURI?.spec || c.tooltip}" (already open — inspect in background with browser.tabs.target(${idx}), do not overwrite current tab)`
+        );
+      } else {
+        chipLines.push(`${c.name} (${c.tooltip})`);
+      }
+    }
+
     const abortController = new win.AbortController();
+    state.mentionedTabs = matchedTabs;
+    state.agentTab = matchedTabs.size
+      ? matchedTabs.values().next().value
+      : win.gBrowser?.selectedTab || null;
     state.chat.running = true;
     state.chat.abortController = abortController;
     this._syncRunningStateUI(win);
@@ -2322,9 +2453,7 @@ export class DesktopMode {
     this._syncTurnUI(win, turn);
 
     const thinkStart = Date.now();
-    const chipContext = chips.length
-      ? `\nAttached/Mentioned items: ${chips.map(c => `${c.name} (${c.tooltip})`).join(", ")}`
-      : "";
+    const chipContext = chipLines.length ? `\nAttached/Mentioned items:\n- ${chipLines.join("\n- ")}` : "";
     state.chat.messages.push({
       role: "user",
       content: `${promptText}${chipContext}`,
@@ -2382,6 +2511,15 @@ export class DesktopMode {
               turn.browserRunning = true;
               turn.finalText = "";
               turn.statusText = "Browsing…";
+              if (!state.cursorState.active) {
+                this._setCursor(win, {
+                  x: 48,
+                  y: 36,
+                  cursor: "default",
+                  brief: `Working on "${this._getAgentTab(win)?.label || "tab"}"…`,
+                  badge: "live",
+                });
+              }
               // Gate rule: do not append to finalText once browser is called
             } else if (!turn.browserRunning && !partialFence) {
               turn.finalText = cleaned;
@@ -2461,6 +2599,8 @@ export class DesktopMode {
       }
     } finally {
       this._hideCursor(win);
+      state.agentTab = null;
+      state.mentionedTabs?.clear();
       turn.thinkingDone = true;
       turn.browserRunning = false;
       turn.done = true;
