@@ -200,6 +200,7 @@
         isHovered = true;
         tabbox.setAttribute("notch-hovered", "true");
         tabbox.setAttribute("notch-open", "true");
+        window.DesktopMode?.warmupLLM?.();
         setTimeout(() => notchInput?.focus(), 160);
       }
 
@@ -576,16 +577,13 @@
       }
 
       function renderMockResponse(mdText, chipMap) {
-        renderRichContainer(notchResponse, mdText, chipMap, { withHeader: true });
+        renderRichContainer(notchResponse, mdText, chipMap, {
+          withHeader: true,
+          title: window.DesktopMode?.getModelName?.() || "gemma4:e4b",
+        });
       }
 
       function sendPromptFromInput(inputEl = getActiveInput(), { allowStop = false } = {}) {
-        if (window.DesktopMode?.isAgentRunning?.(window)) {
-          if (allowStop) {
-            window.DesktopMode.stopAgent(window);
-          }
-          return;
-        }
         if (!inputEl) {
           return;
         }
@@ -612,6 +610,10 @@
           }
         }
         const rawPrompt = textParts.join("").replace(/\u200B/g, "").trim();
+        if (window.DesktopMode?.isAgentRunning?.(window) && allowStop && !rawPrompt && !chips.length) {
+          window.DesktopMode.stopAgent(window);
+          return;
+        }
         if (!rawPrompt && !chips.length) {
           return;
         }
@@ -931,7 +933,11 @@
             (!notchMentionPopup ||
               (!notchMentionPopup.contains(e.target) && notchMentionPopup.state !== "open"))
           ) {
-            closeNotch();
+            if (window.DesktopMode?.isAgentRunning?.(window)) {
+              notchInput?.blur();
+            } else {
+              closeNotch();
+            }
           }
         },
         true

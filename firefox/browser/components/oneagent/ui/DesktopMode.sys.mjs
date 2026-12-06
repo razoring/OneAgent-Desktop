@@ -5,6 +5,8 @@
 const PIP_URI = "chrome://browser/content/oneagent/desktop-pip.xhtml";
 import { LLMTransport } from "moz-src:///browser/components/oneagent/core/LLMTransport.sys.mjs";
 import { BrowserSDK } from "moz-src:///browser/components/oneagent/sdk/BrowserSDK.sys.mjs";
+import { DomainsSystem } from "moz-src:///browser/components/oneagent/sdk/DomainsSystem.sys.mjs";
+import { OneAgentParent } from "moz-src:///browser/components/oneagent/actors/OneAgentParent.sys.mjs";
 
 const CURSOR_PATHS = {
   default: "M5 3l14 9.5-6.2 1.6 3.1 6-2.3 1.2-3.1-6L6 18.5z",
@@ -14,581 +16,6 @@ const CURSOR_PATHS = {
   grab: "M8.5 11.5V5.3a1.1 1.1 0 0 1 2.2 0v5h.8V4.2a1.1 1.1 0 0 1 2.2 0v6.1h.8V5.1a1.1 1.1 0 0 1 2.2 0v5.7h.8V7.6a1.1 1.1 0 0 1 2.2 0v7.1c0 3-2.3 5.3-5.3 5.3h-2.1c-1.7 0-3.3-.9-4.2-2.4l-2.3-3.8a1.2 1.2 0 0 1 1.9-1.4l.8.8z",
   grabbing:
     "M7.5 11.5V8.3a1.2 1.2 0 0 1 2.4 0v1.5h.6V7.6a1.2 1.2 0 0 1 2.4 0v2.2h.6V8a1.2 1.2 0 0 1 2.4 0v2h.6V9.2a1.2 1.2 0 0 1 2.4 0v5.5c0 2.9-2.3 5.3-5.2 5.3h-2.2c-1.7 0-3.2-.8-4.1-2.2l-1.9-3a1.3 1.3 0 0 1 2-1.6z",
-};
-
-const CONTENT_BRIDGE_SCRIPT = function () {
-  if (globalThis.__oneAgentBridgeInstalled) {
-    return;
-  }
-  globalThis.__oneAgentBridgeInstalled = true;
-  const refMap = new Map();
-
-  function classifyElement(el) {
-    if (!el) {
-      return "default";
-    }
-    const tag = (el.tagName || "").toLowerCase();
-    const type = (el.type || "").toLowerCase();
-    const role = (el.getAttribute?.("role") || "").toLowerCase();
-    if (
-      tag === "textarea" ||
-      el.isContentEditable ||
-      role === "textbox" ||
-      role === "searchbox" ||
-      (tag === "input" &&
-        !["button", "submit", "reset", "checkbox", "radio", "range", "color", "file", "image"].includes(type))
-    ) {
-      return "text";
-    }
-    if (
-      tag === "a" ||
-      tag === "button" ||
-      tag === "select" ||
-      tag === "summary" ||
-      ["button", "link", "tab", "menuitem", "checkbox", "switch", "option"].includes(role) ||
-      (tag === "input" && ["button", "submit", "reset", "checkbox", "radio"].includes(type)) ||
-      typeof el.onclick === "function"
-    ) {
-      return "pointer";
-    }
-    return "default";
-  }
-
-  function getLabel(el) {
-    if (!el) {
-      return "";
-    }
-    return (
-      el.getAttribute?.("aria-label") ||
-      el.placeholder ||
-      el.title ||
-      el.innerText?.replace(/\s+/g, " ")?.trim()?.slice(0, 70) ||
-      el.value?.toString()?.slice(0, 40) ||
-      el.getAttribute?.("alt") ||
-      el.id ||
-      el.tagName?.toLowerCase() ||
-      ""
-    ).trim();
-  }
-
-  function queryAllDeep(root, selector) {
-    const out = [];
-    const seen = new Set();
-    const visit = node => {
-      if (!node || typeof node.querySelectorAll !== "function") {
-        return;
-      }
-      for (const el of node.querySelectorAll(selector)) {
-        if (!seen.has(el)) {
-          seen.add(el);
-          out.push(el);
-        }
-      }
-      for (const el of node.querySelectorAll("*")) {
-        if (el.shadowRoot) {
-          visit(el.shadowRoot);
-        }
-      }
-    };
-    visit(root);
-    return out;
-  }
-
-  function collectElements(doc, win) {
-    refMap.clear();
-    const query =
-      "a[href], button, input, textarea, select, summary, [role='button'], [role='link'], [role='textbox'], [role='searchbox'], [role='tab'], [contenteditable='true']";
-    const nodes = queryAllDeep(doc, query);
-    const list = [];
-    let idx = 0;
-    for (const el of nodes) {
-      const r = el.getBoundingClientRect();
-      if (r.width < 4 || r.height < 4) {
-        continue;
-      }
-      if (
-        win.innerHeight > 0 &&
-        (r.bottom < 0 || r.top > win.innerHeight || r.right < 0 || r.left > win.innerWidth)
-      ) {
-        continue;
-      }
-      const st = win.getComputedStyle(el);
-      if (st.display === "none" || st.visibility === "hidden" || parseFloat(st.opacity) === 0) {
-        continue;
-      }
-      idx++;
-      const ref = `@e${idx}`;
-      refMap.set(ref, el);
-      const item = {
-        ref,
-        tag: el.tagName.toLowerCase(),
-        type: el.type || undefined,
-        label: getLabel(el),
-      };
-      if (item.tag === "a" && el.href) {
-        item.href = String(el.href).slice(0, 120);
-      } else if ((item.tag === "input" || item.tag === "textarea") && el.value) {
-        item.value = String(el.value).slice(0, 60);
-      }
-      list.push(item);
-      if (list.length >= 50) {
-        break;
-      }
-    }
-    return list;
-  }
-
-  function resolveTarget(doc, win, target, preferInput = false) {
-    if (!target) {
-      if (preferInput) {
-        return queryAllDeep(
-          doc,
-          "input[type='search'], input[type='text'], input:not([type]), textarea, [contenteditable='true'], [role='searchbox'], [role='textbox']"
-        )[0] || null;
-      }
-      return doc.activeElement || doc.body;
-    }
-    const str = String(target).trim();
-    if (refMap.has(str)) {
-      const el = refMap.get(str);
-      if (el && el.isConnected) {
-        return el;
-      }
-    }
-    if (str.startsWith("@e")) {
-      collectElements(doc, win);
-      if (refMap.has(str)) {
-        return refMap.get(str);
-      }
-    }
-    try {
-      const bySel = doc.querySelector(str) || queryAllDeep(doc, str)[0];
-      if (bySel) {
-        return bySel;
-      }
-    } catch (e) {}
-
-    const needle = str.toLowerCase();
-    const pool = preferInput
-      ? queryAllDeep(
-          doc,
-          "input, textarea, [contenteditable='true'], [role='textbox'], [role='searchbox']"
-        )
-      : queryAllDeep(
-          doc,
-          "a, button, input, textarea, select, summary, [role='button'], [role='link'], [role='tab'], [contenteditable='true'], h1, h2, h3"
-        );
-    let partialMatch = null;
-    for (const el of pool) {
-      const lbl = getLabel(el).toLowerCase();
-      if (lbl === needle || (el.id && el.id.toLowerCase() === needle)) {
-        return el;
-      }
-      if (!partialMatch) {
-        const hay = `${lbl} ${el.name || ""} ${el.id || ""}`.toLowerCase();
-        if (hay.includes(needle)) {
-          partialMatch = el;
-        }
-      }
-    }
-    if (partialMatch) {
-      return partialMatch;
-    }
-    return preferInput
-      ? queryAllDeep(doc, "input, textarea, [contenteditable='true']")[0] || null
-      : null;
-  }
-
-  function getElementMetrics(el, win) {
-    if (!el) {
-      return {
-        cx: Math.round(win.innerWidth * 0.5),
-        cy: Math.round(win.innerHeight * 0.4),
-        viewW: Math.max(1, win.innerWidth),
-        viewH: Math.max(1, win.innerHeight),
-        cursor: "default",
-        label: "",
-      };
-    }
-    try {
-      el.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
-    } catch (e) {}
-    const r = el.getBoundingClientRect();
-    return {
-      cx: Math.round(Math.max(8, Math.min(win.innerWidth - 8, r.left + r.width / 2))),
-      cy: Math.round(Math.max(8, Math.min(win.innerHeight - 8, r.top + r.height / 2))),
-      viewW: Math.max(1, win.innerWidth),
-      viewH: Math.max(1, win.innerHeight),
-      cursor: classifyElement(el),
-      label: getLabel(el),
-    };
-  }
-
-  function clearSourceHighlights(doc, win) {
-    try {
-      win.CSS?.highlights?.delete("oneagent-source");
-    } catch (e) {}
-    try {
-      for (const mk of doc.querySelectorAll("mark[data-oneagent-highlight]")) {
-        const parent = mk.parentNode;
-        if (parent) {
-          parent.replaceChild(doc.createTextNode(mk.textContent || ""), mk);
-          parent.normalize();
-        }
-      }
-    } catch (e) {}
-  }
-
-  function buildNormalizedTextIndex(doc) {
-    const walker = doc.createTreeWalker(doc.body || doc.documentElement, 4, {
-      acceptNode(node) {
-        const p = node.parentElement;
-        if (!p) {
-          return 2;
-        }
-        const tag = p.tagName.toLowerCase();
-        if (tag === "script" || tag === "style" || tag === "noscript" || tag === "textarea" || tag === "input") {
-          return 2;
-        }
-        return 1;
-      },
-    });
-    let norm = "";
-    const map = [];
-    let prevSpace = true;
-    let node;
-    while ((node = walker.nextNode())) {
-      const str = node.nodeValue || "";
-      for (let i = 0; i < str.length; i++) {
-        const ch = str[i];
-        if (/\s/.test(ch)) {
-          if (!prevSpace && norm.length > 0) {
-            norm += " ";
-            map.push({ node, offset: i });
-            prevSpace = true;
-          }
-        } else {
-          norm += ch.toLowerCase();
-          map.push({ node, offset: i });
-          prevSpace = false;
-        }
-      }
-      if (!prevSpace && norm.length > 0) {
-        norm += " ";
-        map.push({ node, offset: str.length });
-        prevSpace = true;
-      }
-    }
-    return { norm, map };
-  }
-
-  function applySourceHighlights(doc, win, quotes = [], shouldScroll = true) {
-    clearSourceHighlights(doc, win);
-    const cleanQuotes = (Array.isArray(quotes) ? quotes : [quotes])
-      .map(q => String(q || "").replace(/\s+/g, " ").trim())
-      .filter(q => q.length >= 2);
-    if (!cleanQuotes.length || !(doc.body || doc.documentElement)) {
-      return 0;
-    }
-    let styleEl = doc.getElementById("oneagent-highlight-style");
-    if (!styleEl) {
-      styleEl = doc.createElement("style");
-      styleEl.id = "oneagent-highlight-style";
-      styleEl.textContent = `::highlight(oneagent-source){background-color:rgba(250,204,21,0.38);color:inherit;border-radius:2px;} mark[data-oneagent-highlight]{background-color:rgba(250,204,21,0.38);color:inherit;border-radius:2px;padding:0 1px;}`;
-      (doc.head || doc.documentElement).appendChild(styleEl);
-    }
-    const { norm, map } = buildNormalizedTextIndex(doc);
-    const ranges = [];
-    for (const rawQ of cleanQuotes) {
-      const qLower = rawQ.toLowerCase();
-      let idx = norm.indexOf(qLower);
-      let matchLen = qLower.length;
-      if (idx === -1) {
-        const trimmed = qLower.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
-        if (trimmed.length >= 3) {
-          idx = norm.indexOf(trimmed);
-          matchLen = trimmed.length;
-        }
-      }
-      if (idx === -1) {
-        const words = qLower.split(" ").filter(Boolean);
-        if (words.length >= 4) {
-          const head = words.slice(0, Math.min(6, words.length)).join(" ");
-          idx = norm.indexOf(head);
-          matchLen = head.length;
-        }
-      }
-      if (idx === -1 || idx + matchLen > map.length) {
-        continue;
-      }
-      const startEntry = map[idx];
-      const endEntry = map[idx + matchLen - 1];
-      if (!startEntry || !endEntry) {
-        continue;
-      }
-      try {
-        const range = doc.createRange();
-        range.setStart(startEntry.node, startEntry.offset);
-        const endMax = endEntry.node.nodeValue ? endEntry.node.nodeValue.length : 0;
-        range.setEnd(endEntry.node, Math.min(endMax, endEntry.offset + 1));
-        ranges.push(range);
-      } catch (e) {}
-    }
-    if (!ranges.length) {
-      return 0;
-    }
-    if (win.CSS?.highlights && typeof win.Highlight === "function") {
-      win.CSS.highlights.set("oneagent-source", new win.Highlight(...ranges));
-    } else {
-      for (const r of ranges) {
-        try {
-          const mk = doc.createElement("mark");
-          mk.setAttribute("data-oneagent-highlight", "true");
-          r.surroundContents(mk);
-        } catch (e) {}
-      }
-    }
-    if (shouldScroll) {
-      try {
-        const anchor = ranges[0].startContainer?.parentElement;
-        anchor?.scrollIntoView({ block: "center", inline: "nearest", behavior: "smooth" });
-      } catch (e) {}
-    }
-    return ranges.length;
-  }
-
-  addMessageListener("OneAgent:Command", async msg => {
-    const { id, cmd, args = {} } = msg.data || {};
-    const win = content;
-    const doc = win?.document;
-    if (cmd === "ping") {
-      sendAsyncMessage("OneAgent:Result", { id, ok: true });
-      return;
-    }
-    if (!win || !doc) {
-      sendAsyncMessage("OneAgent:Result", { id, ok: false, error: "No content document" });
-      return;
-    }
-    try {
-      if (cmd === "observe") {
-        const elements = collectElements(doc, win);
-        const text = (doc.body?.innerText || "").replace(/\s+/g, " ").trim().slice(0, 3600);
-        sendAsyncMessage("OneAgent:Result", {
-          id,
-          ok: true,
-          result: {
-            url: doc.location?.href || "",
-            title: doc.title || "",
-            text,
-            fullText: (doc.body?.innerText || "").replace(/\s+/g, " ").trim().slice(0, 15000),
-            elements,
-          },
-        });
-        return;
-      }
-      if (cmd === "locate") {
-        const el = resolveTarget(doc, win, args.target, args.preferInput);
-        sendAsyncMessage("OneAgent:Result", {
-          id,
-          ok: Boolean(el),
-          result: getElementMetrics(el, win),
-        });
-        return;
-      }
-      if (cmd === "highlight") {
-        const matched = applySourceHighlights(
-          doc,
-          win,
-          args.quotes ?? args.text ?? [],
-          args.scroll !== false
-        );
-        sendAsyncMessage("OneAgent:Result", {
-          id,
-          ok: true,
-          result: { matched, url: doc.location?.href || "" },
-        });
-        return;
-      }
-      if (cmd === "clearHighlights") {
-        clearSourceHighlights(doc, win);
-        sendAsyncMessage("OneAgent:Result", { id, ok: true });
-        return;
-      }
-      if (cmd === "click") {
-        const el = resolveTarget(doc, win, args.target, false);
-        if (!el) {
-          sendAsyncMessage("OneAgent:Result", {
-            id,
-            ok: false,
-            error: `Element not found: ${args.target}`,
-          });
-          return;
-        }
-        const metrics = getElementMetrics(el, win);
-        el.focus?.();
-        const utils = win.windowUtils;
-        if (utils && args.trusted !== false) {
-          try {
-            utils.sendMouseEvent("mousemove", metrics.cx, metrics.cy, 0, 0, 0);
-            utils.sendMouseEvent("mousedown", metrics.cx, metrics.cy, 0, 1, 0);
-            utils.sendMouseEvent("mouseup", metrics.cx, metrics.cy, 0, 1, 0);
-            sendAsyncMessage("OneAgent:Result", { id, ok: true, result: metrics });
-            return;
-          } catch (e) {}
-        }
-        for (const type of ["pointerdown", "mousedown", "mouseup"]) {
-          el.dispatchEvent(
-            new win.MouseEvent(type, {
-              bubbles: true,
-              cancelable: true,
-              view: win,
-              clientX: metrics.cx,
-              clientY: metrics.cy,
-            })
-          );
-        }
-        if (typeof el.click === "function") {
-          el.click();
-        } else {
-          el.dispatchEvent(
-            new win.MouseEvent("click", {
-              bubbles: true,
-              cancelable: true,
-              view: win,
-              clientX: metrics.cx,
-              clientY: metrics.cy,
-            })
-          );
-        }
-        sendAsyncMessage("OneAgent:Result", { id, ok: true, result: metrics });
-        return;
-      }
-      if (cmd === "type") {
-        const el = resolveTarget(doc, win, args.target, true);
-        if (!el) {
-          sendAsyncMessage("OneAgent:Result", {
-            id,
-            ok: false,
-            error: `Input not found: ${args.target}`,
-          });
-          return;
-        }
-        const metrics = getElementMetrics(el, win);
-        metrics.cursor = "text";
-        el.focus?.();
-        const text = String(args.text ?? "");
-        const nextVal = args.clear === false ? (el.isContentEditable ? el.textContent : el.value || "") + text : text;
-        if (el.isContentEditable) {
-          el.textContent = nextVal;
-        } else {
-          const proto = el.tagName === "TEXTAREA" ? win.HTMLTextAreaElement?.prototype : win.HTMLInputElement?.prototype;
-          const desc = proto ? Object.getOwnPropertyDescriptor(proto, "value") : null;
-          if (desc?.set) {
-            desc.set.call(el, nextVal);
-          } else {
-            el.value = nextVal;
-          }
-        }
-        el.dispatchEvent(new win.Event("input", { bubbles: true }));
-        el.dispatchEvent(new win.Event("change", { bubbles: true }));
-        if (args.submit) {
-          for (const kType of ["keydown", "keypress", "keyup"]) {
-            el.dispatchEvent(
-              new win.KeyboardEvent(kType, {
-                key: "Enter",
-                code: "Enter",
-                keyCode: 13,
-                which: 13,
-                bubbles: true,
-                cancelable: true,
-              })
-            );
-          }
-          if (el.form) {
-            if (el.form.requestSubmit) {
-              el.form.requestSubmit();
-            } else {
-              el.form.submit();
-            }
-          }
-        }
-        sendAsyncMessage("OneAgent:Result", { id, ok: true, result: metrics });
-        return;
-      }
-      if (cmd === "blindFill") {
-        const setVal = (el, v) => {
-          const d = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value");
-          d.set.call(el, v);
-          el.dispatchEvent(new win.Event("input", { bubbles: true }));
-          el.dispatchEvent(new win.Event("change", { bubbles: true }));
-        };
-        const pw = queryAllDeep(doc, "input[type='password']")[0];
-        if (!pw) {
-          sendAsyncMessage("OneAgent:Result", { id, ok: false, error: "No password field" });
-          return;
-        }
-        const user = queryAllDeep(
-          doc,
-          "input[type='email'], input[type='text'], input[autocomplete='username'], input:not([type])"
-        ).find(i => i.compareDocumentPosition(pw) & 4);
-        if (user && args.username) {
-          setVal(user, args.username);
-        }
-        setVal(pw, args.password);
-        if (args.submit) {
-          if (pw.form?.requestSubmit) {
-            pw.form.requestSubmit();
-          } else {
-            pw.form?.submit();
-          }
-        }
-        sendAsyncMessage("OneAgent:Result", { id, ok: true });
-        return;
-      }
-      if (cmd === "scroll") {
-        const dir = args.dir;
-        let dy = 420;
-        if (typeof dir === "number") {
-          dy = dir;
-        } else if (dir === "up") {
-          dy = -420;
-        } else if (dir === "top") {
-          dy = -win.scrollY;
-        } else if (dir === "bottom") {
-          dy = (doc.documentElement?.scrollHeight || 2000) - win.scrollY;
-        }
-        win.scrollBy({ top: dy, left: 0, behavior: "instant" });
-        sendAsyncMessage("OneAgent:Result", {
-          id,
-          ok: true,
-          result: { scrollY: Math.round(win.scrollY + dy) },
-        });
-        return;
-      }
-      if (cmd === "eval") {
-        const sb = Cu.Sandbox([win], {
-          sandboxPrototype: win,
-          wantXrays: false,
-        });
-        const val = await Cu.evalInSandbox(`(async () => { ${args.code}\n })()`, sb);
-        let safeVal = null;
-        try {
-          safeVal = JSON.parse(JSON.stringify(val ?? null));
-        } catch (e) {
-          safeVal = String(val);
-        }
-        sendAsyncMessage("OneAgent:Result", { id, ok: true, result: safeVal });
-        return;
-      }
-      sendAsyncMessage("OneAgent:Result", { id, ok: false, error: `Unknown command: ${cmd}` });
-    } catch (err) {
-      sendAsyncMessage("OneAgent:Result", {
-        id,
-        ok: false,
-        error: err?.message || String(err),
-      });
-    }
-  });
 };
 
 export class DesktopMode {
@@ -901,10 +328,7 @@ export class DesktopMode {
 
   static onPipClosed(win) {
     const state = this._getState(win);
-    if (state.streamTimer) {
-      win.clearInterval(state.streamTimer);
-      state.streamTimer = null;
-    }
+    this._stopStreamLoopIfIdle(win);
     state.pipWindow = null;
   }
 
@@ -1113,12 +537,8 @@ export class DesktopMode {
       { once: true }
     );
 
-    if (state.streamTimer) {
-      win.clearInterval(state.streamTimer);
-    }
     this._syncCursorOverlays(win);
-    this._renderStreamTick(win);
-    state.streamTimer = win.setInterval(() => this._renderStreamTick(win), 50);
+    this._ensureStreamLoop(win);
   }
 
   static _openPip(win) {
@@ -1152,33 +572,39 @@ export class DesktopMode {
 
   static _closePip(win) {
     const state = this._getState(win);
-    if (state.streamTimer) {
-      win.clearInterval(state.streamTimer);
-      state.streamTimer = null;
-    }
     if (state.pipWindow && !state.pipWindow.closed) {
       try {
         state.pipWindow.close();
       } catch (e) {}
     }
     state.pipWindow = null;
+    this._stopStreamLoopIfIdle(win);
+  }
+
+  static _ensureStreamLoop(win) {
+    const state = this._getState(win);
+    if (state.streamTimer) {
+      return;
+    }
+    this._renderStreamTick(win);
+    state.streamTimer = win.setInterval(() => this._renderStreamTick(win), 50);
+  }
+
+  static _stopStreamLoopIfIdle(win) {
+    const state = this._getState(win);
+    const hasPip = Boolean(state.pipWindow && !state.pipWindow.closed);
+    if (!state.active && !hasPip && state.streamTimer) {
+      win.clearInterval(state.streamTimer);
+      state.streamTimer = null;
+    }
   }
 
   static _startEmbedStream(win) {
-    const state = this._getState(win);
-    if (state.embedTimer) {
-      win.clearInterval(state.embedTimer);
-    }
-    this._renderStreamTick(win);
-    state.embedTimer = win.setInterval(() => this._renderStreamTick(win), 50);
+    this._ensureStreamLoop(win);
   }
 
   static _stopEmbedStream(win) {
-    const state = this._getState(win);
-    if (state.embedTimer) {
-      win.clearInterval(state.embedTimer);
-      state.embedTimer = null;
-    }
+    this._stopStreamLoopIfIdle(win);
   }
 
   static _ensureCursorDOM(el, doc) {
@@ -1216,31 +642,60 @@ export class DesktopMode {
   }
 
   static _getAgentBrowser(win) {
+    const state = this._getState(win);
+    if (state.appbarBrowser && state.appbarBrowser.isConnected) {
+      return state.appbarBrowser;
+    }
     return this._getAgentTab(win)?.linkedBrowser || null;
   }
 
-  static _bridgeManagers = new WeakSet();
-
   static _syncCursorOverlays(win) {
     const state = this._getState(win);
+    const cs = state.cursorState;
     const pipDoc =
       state.pipWindow && !state.pipWindow.closed ? state.pipWindow.document : null;
-    for (const [targetDoc, id] of [
-      [win.document, "browser-agent-cursor"],
-      [win.document, "desktop-operator-cursor"],
-      [pipDoc, "pip-agent-cursor"],
+    const showInDesktop = Boolean(cs.active && state.active);
+    const showInPip = Boolean(cs.active && pipDoc && !state.paused);
+    for (const [targetDoc, id, visible] of [
+      [win.document, "desktop-operator-cursor", showInDesktop],
+      [pipDoc, "pip-agent-cursor", showInPip],
     ]) {
       const el = targetDoc?.getElementById(id);
-      if (el) {
-        el.hidden = true;
+      if (!el) {
+        continue;
+      }
+      el.hidden = !visible;
+      if (visible) {
+        el.style.left = cs.x;
+        el.style.top = cs.y;
+        el.setAttribute("data-cursor", cs.cursor || "default");
+        el.classList.toggle("clicking", Boolean(cs.clicking));
+        const bt = el.querySelector(".desktop-cursor-brief-text");
+        const bs = el.querySelector(".desktop-cursor-brief-state");
+        if (bt) {
+          bt.textContent = cs.brief || "";
+        }
+        if (bs) {
+          bs.textContent = cs.badge || "live";
+        }
       }
     }
   }
 
-  static _setCursor(win) {
+  static _setCursor(win, { x, y, cursor = "default", brief = "", badge = "live", clicking = false } = {}) {
     const state = this._getState(win);
-    state.cursorState.active = false;
-    state.cursorState.clicking = false;
+    const cs = state.cursorState;
+    cs.active = true;
+    if (x !== undefined) {
+      cs.x = typeof x === "number" ? `${x}%` : x;
+    }
+    if (y !== undefined) {
+      cs.y = typeof y === "number" ? `${y}%` : y;
+    }
+    cs.cursor = cursor;
+    cs.brief = brief;
+    cs.badge = badge;
+    cs.clicking = clicking;
     this._syncCursorOverlays(win);
   }
 
@@ -1294,54 +749,6 @@ export class DesktopMode {
     };
   }
 
-  static _ensureContentBridge(browser, force = false) {
-    const mm = browser?.messageManager;
-    if (!mm) {
-      return;
-    }
-    if (force || !this._bridgeManagers.has(mm)) {
-      this._bridgeManagers.add(mm);
-      const src = `data:application/javascript;charset=utf-8,${encodeURIComponent(
-        `(${CONTENT_BRIDGE_SCRIPT.toString()})()`
-      )}`;
-      mm.loadFrameScript(src, true);
-    }
-  }
-
-  static _dispatchContentCommand(win, browser, cmd, args = {}, timeoutMs = 3500) {
-    const state = this._getState(win);
-    const mm = browser?.messageManager;
-    if (!mm) {
-      return Promise.resolve({ ok: false, error: "No active browser tab" });
-    }
-    const id = `oa_${++state.cmdSeq}_${Date.now()}`;
-    return new Promise(resolve => {
-      let timer = null;
-      const onMsg = msg => {
-        if (msg.data?.id !== id) {
-          return;
-        }
-        mm.removeMessageListener("OneAgent:Result", onMsg);
-        if (timer) {
-          win.clearTimeout(timer);
-        }
-        resolve(msg.data);
-      };
-      mm.addMessageListener("OneAgent:Result", onMsg);
-      timer = win.setTimeout(() => {
-        mm.removeMessageListener("OneAgent:Result", onMsg);
-        resolve({ ok: false, timedOut: true, error: `Timeout waiting for ${cmd}` });
-      }, timeoutMs);
-      try {
-        mm.sendAsyncMessage("OneAgent:Command", { id, cmd, args });
-      } catch (e) {
-        mm.removeMessageListener("OneAgent:Result", onMsg);
-        win.clearTimeout(timer);
-        resolve({ ok: false, error: e?.message || String(e) });
-      }
-    });
-  }
-
   // Keep a non-selected agent tab fully live (timers, layout, rAF) while it is driven.
   static _leaseBackground(win, browser) {
     const state = this._getState(win);
@@ -1349,6 +756,10 @@ export class DesktopMode {
       return;
     }
     state.bgLeases ||= new Set();
+    const tab = win.gBrowser?.getTabForBrowser?.(browser);
+    if (tab) {
+      tab.setAttribute("oneagent-bg-active", "true");
+    }
     if (state.bgLeases.has(browser)) {
       return;
     }
@@ -1363,6 +774,8 @@ export class DesktopMode {
     const state = this._getState(win);
     for (const b of state.bgLeases || []) {
       try {
+        const tab = win.gBrowser?.getTabForBrowser?.(b);
+        tab?.removeAttribute("oneagent-bg-active");
         b.preserveLayers?.(false);
         if (b !== win.gBrowser?.selectedBrowser) {
           b.docShellIsActive = false;
@@ -1370,23 +783,28 @@ export class DesktopMode {
       } catch (e) {}
     }
     state.bgLeases?.clear();
+    state.appbarBrowser = null;
   }
 
-  static async _sendContentCommand(win, cmd, args = {}, timeoutMs = 3500) {
+  static async _sendContentCommand(win, cmd, args = {}, timeoutMs = 6000) {
     const browser = this._getAgentBrowser(win);
-    if (!browser?.messageManager) {
+    if (!browser) {
       return { ok: false, error: "No active browser tab" };
     }
     this._leaseBackground(win, browser);
-    this._ensureContentBridge(browser);
-    let res = await this._dispatchContentCommand(win, browser, cmd, args, timeoutMs);
-    if (!res?.ok && res?.timedOut) {
-      this._ensureContentBridge(browser, true);
-      await this._wait(win, 120);
-      const freshBrowser = this._getAgentBrowser(win) || browser;
-      res = await this._dispatchContentCommand(win, freshBrowser, cmd, args, timeoutMs);
-    }
+    const res = await OneAgentParent.sendToBrowser(browser, cmd, args, timeoutMs);
     this._recordSource(win, res);
+    if (res?.ok && res.result?.viewW) {
+      const coords = this._mapContentToWindowCoords(win, res.result);
+      this._setCursor(win, {
+        x: coords.x,
+        y: coords.y,
+        cursor: res.result.cursor || "default",
+        brief: res.result.label || cmd,
+        badge: cmd,
+        clicking: cmd === "click",
+      });
+    }
     return res;
   }
 
@@ -1410,15 +828,33 @@ export class DesktopMode {
   }
 
   /**
-   * Deterministic citations: link the longest verbatim phrase shared between each
-   * answer sentence and the pages the agent actually saw (text fragment link).
+   * Deterministic citations: link the highest-information verbatim phrase shared
+   * between each answer sentence and the pages read, downweighting stopwords and
+   * question-topic words so factual answers (dates, numbers, names) win over topics.
    */
-  static _autoCite(text, sources) {
+  static _autoCite(text, sources, userQuery = "") {
     if (!sources?.length || /#:~:text=/.test(text)) {
       return text;
     }
+    const STOP = new Set([
+      "the", "a", "an", "of", "in", "on", "at", "to", "for", "by", "and", "or",
+      "is", "was", "were", "are", "be", "been", "that", "this", "it", "with",
+      "from", "as", "into", "over", "after", "before", "during", "when", "where",
+      "what", "which", "who", "how", "did", "does", "do", "has", "have", "had",
+    ]);
     const strip = w => w.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
     const clean = w => strip(w).toLowerCase();
+    const qWords = new Set(String(userQuery).split(/\s+/).map(clean).filter(w => w.length > 1));
+    const tokWeight = w => {
+      if (!w || STOP.has(w)) {
+        return 0.15;
+      }
+      let score = /\d/.test(w) ? 4.5 : w.length >= 4 ? 2.0 : 1.2;
+      if (qWords.has(w)) {
+        score *= 0.3;
+      }
+      return score;
+    };
     const src = sources.map(x => {
       const words = x.text.split(/\s+/).filter(Boolean);
       return { url: x.url, words, norm: words.map(clean) };
@@ -1436,33 +872,57 @@ export class DesktopMode {
       return line
         .split(/(?<=[.!?])\s+/)
         .map(sent => {
-          if (links >= 6 || sent.length < 25) {
+          if (links >= 6 || sent.length < 20) {
             return sent;
           }
           const sw = sent.split(/\s+/);
           const sn = sw.map(clean);
-          let best = { len: 0 };
-          for (const s of src) {
-            let prev = new Array(s.norm.length + 1).fill(0);
+          let best = { score: 0, len: 0 };
+          for (const srcItem of src) {
+            let prev = new Array(srcItem.norm.length + 1).fill(0);
             for (let i = 1; i <= sn.length; i++) {
-              const cur = new Array(s.norm.length + 1).fill(0);
-              for (let j = 1; j <= s.norm.length; j++) {
-                if (sn[i - 1] && sn[i - 1] === s.norm[j - 1]) {
-                  cur[j] = prev[j - 1] + 1;
-                  if (cur[j] > best.len) {
-                    best = { len: cur[j], si: i - cur[j], sj: j - cur[j], s };
+              const cur = new Array(srcItem.norm.length + 1).fill(0);
+              for (let j = 1; j <= srcItem.norm.length; j++) {
+                if (sn[i - 1] && sn[i - 1] === srcItem.norm[j - 1]) {
+                  const run = prev[j - 1] + 1;
+                  cur[j] = run;
+                  if (run >= 2) {
+                    const spanLen = Math.min(run, 8);
+                    let sStart = i - spanLen;
+                    let sEnd = i;
+                    let jStart = j - spanLen;
+                    while (sStart < sEnd - 1 && STOP.has(sn[sStart])) {
+                      sStart++;
+                      jStart++;
+                    }
+                    while (sEnd > sStart + 1 && STOP.has(sn[sEnd - 1])) {
+                      sEnd--;
+                    }
+                    const trimmedLen = sEnd - sStart;
+                    if (trimmedLen >= 2) {
+                      let sc = 0;
+                      let contentToks = 0;
+                      for (let k = sStart; k < sEnd; k++) {
+                        sc += tokWeight(sn[k]);
+                        if (!STOP.has(sn[k])) {
+                          contentToks++;
+                        }
+                      }
+                      if (contentToks >= 2 && sc > best.score) {
+                        best = { score: sc, len: trimmedLen, si: sStart, sj: jStart, s: srcItem };
+                      }
+                    }
                   }
                 }
               }
               prev = cur;
             }
           }
-          if (best.len < 3) {
+          if (best.score <= 0) {
             return sent;
           }
-          const n = Math.min(best.len, 8);
-          const phrase = strip(sw.slice(best.si, best.si + n).join(" "));
-          const quote = strip(best.s.words.slice(best.sj, best.sj + n).join(" "));
+          const phrase = strip(sw.slice(best.si, best.si + best.len).join(" "));
+          const quote = strip(best.s.words.slice(best.sj, best.sj + best.len).join(" "));
           if (!phrase || !quote || /[\[\]()*`]/.test(phrase) || !sent.includes(phrase)) {
             return sent;
           }
@@ -1515,19 +975,14 @@ export class DesktopMode {
     }
     const start = Date.now();
     if (expectLoad) {
-      while (Date.now() - start < 700 && !browser.webProgress?.isLoadingDocument) {
-        await this._wait(win, 60);
+      while (Date.now() - start < 500 && !browser.webProgress?.isLoadingDocument) {
+        await this._wait(win, 50);
       }
-    } else {
-      await this._wait(win, 120);
-    }
-    while (Date.now() - start < maxWaitMs) {
-      if (!browser.webProgress?.isLoadingDocument) {
-        break;
+      while (Date.now() - start < maxWaitMs && browser.webProgress?.isLoadingDocument) {
+        await this._wait(win, 80);
       }
-      await this._wait(win, 100);
     }
-    await this._wait(win, 80);
+    await OneAgentParent.sendToBrowser(browser, "waitForSettled", { maxWaitMs: 900, quietMs: 70 }, 1200);
     this._getState(win).chromeDirty = true;
   }
 
@@ -1748,9 +1203,31 @@ export class DesktopMode {
         return res.ok ? res.result : { error: res.error };
       },
       hover: async (target, brief) => {
-        reportStep(brief || `Locating ${String(target)}…`, "hover");
-        const loc = await this._sendContentCommand(win, "locate", { target });
-        return loc.ok ? loc.result : { error: loc.error };
+        reportStep(brief || `Hovering ${String(target)}…`, "hover");
+        const res = await this._sendContentCommand(win, "hover", { target });
+        logs.push({ action: `page.hover(${JSON.stringify(target)})`, ok: Boolean(res.ok), error: res.error });
+        return res.ok ? res.result : { error: res.error };
+      },
+      pressKey: async (key, mods = {}) => {
+        reportStep(`Pressing ${key}…`, "key");
+        const res = await this._sendContentCommand(win, "pressKey", { key, ...mods });
+        logs.push({ action: `page.pressKey(${JSON.stringify(key)})`, ok: Boolean(res.ok), error: res.error });
+        return res.ok ? res.result : { error: res.error };
+      },
+      select: async (target, value) => {
+        reportStep(`Selecting "${value}"…`, "select");
+        const res = await this._sendContentCommand(win, "select", { target, value });
+        logs.push({ action: `page.select(${JSON.stringify(target)}, ${JSON.stringify(value)})`, ok: Boolean(res.ok), error: res.error });
+        return res.ok ? res.result : { error: res.error };
+      },
+      check: async (target, checked) => {
+        const res = await this._sendContentCommand(win, "check", { target, checked });
+        logs.push({ action: `page.check(${JSON.stringify(target)})`, ok: Boolean(res.ok), error: res.error });
+        return res.ok ? res.result : { error: res.error };
+      },
+      waitFor: async (ms = 800) => {
+        const res = await this._sendContentCommand(win, "waitForSettled", { maxWaitMs: Number(ms) || 800, quietMs: 80 });
+        return res.ok ? res.result : { settled: false };
       },
       eval: async codeOrFn => {
         const body =
@@ -1987,8 +1464,20 @@ export class DesktopMode {
         },
       },
       appbar: {
-        open: async (urlOrApp, brief) => {
-          reportStep(brief || `Opening Appbar${urlOrApp ? `: ${urlOrApp}` : ""}…`, "appbar");
+        list: async () => {
+          const tm = win.AppbarController?.tabManager;
+          return (tm?.tabs || []).map(t => ({
+            id: t.id,
+            title: t.title,
+            url: t.url,
+            pinned: Boolean(t.pinned),
+            isMobile: Boolean(t.isMobile),
+            active: t.id === tm.selectedTabId,
+          }));
+        },
+        open: async (urlOrApp, opts = {}) => {
+          const options = typeof opts === "string" ? { brief: opts } : opts || {};
+          reportStep(options.brief || `Opening Appbar${urlOrApp ? `: ${urlOrApp}` : ""}…`, "appbar");
           const tm = win.AppbarController?.tabManager;
           if (urlOrApp && tm) {
             const fullUrl = /^https?:\/\/|^about:|^chrome:/i.test(String(urlOrApp))
@@ -1999,11 +1488,18 @@ export class DesktopMode {
                 t.url?.toLowerCase().includes(String(urlOrApp).toLowerCase()) ||
                 t.title?.toLowerCase().includes(String(urlOrApp).toLowerCase())
             );
-            if (!existing && tm.addTab) {
-              existing = tm.addTab(fullUrl, String(urlOrApp));
+            if (!existing && tm.createTab) {
+              existing = tm.createTab(fullUrl, {
+                title: options.title,
+                pinned: Boolean(options.pinned),
+                isMobile: options.isMobile,
+                select: options.select !== false,
+              });
+            } else if (existing && options.select !== false) {
+              tm.selectTab?.(existing.id);
             }
-            if (existing && tm.selectTab) {
-              tm.selectTab(existing.id);
+            if (existing?.browser) {
+              state.appbarBrowser = existing.browser;
             }
           } else {
             await win.AppbarController?.showTool?.("viewCustomizeAppbar");
@@ -2012,9 +1508,34 @@ export class DesktopMode {
           logs.push({ action: `browser.appbar.open(${JSON.stringify(urlOrApp || "")})`, ok: true });
           return { appbarOpen: Boolean(win.AppbarController?.isOpen) };
         },
+        target: async q => {
+          const tm = win.AppbarController?.tabManager;
+          const n = String(q || "").toLowerCase();
+          const t = (tm?.tabs || []).find(
+            x => x.id === q || x.title?.toLowerCase().includes(n) || x.url?.toLowerCase().includes(n)
+          );
+          if (!t) {
+            return { error: `Appbar tab not found: ${q}` };
+          }
+          tm._ensureTabLoaded?.(t);
+          state.appbarBrowser = t.browser;
+          logs.push({ action: `browser.appbar.target(${JSON.stringify(q)})`, ok: Boolean(t.browser) });
+          return { title: t.title, url: t.url, targeted: Boolean(t.browser) };
+        },
+        pin: async (q, pinned = true) => {
+          const tm = win.AppbarController?.tabManager;
+          const n = String(q || "").toLowerCase();
+          const t = (tm?.tabs || []).find(x => x.id === q || x.title?.toLowerCase().includes(n));
+          if (!t) {
+            return { error: `Appbar tab not found: ${q}` };
+          }
+          pinned ? tm.pinTab?.(t.id) : tm.unpinTab?.(t.id);
+          return { pinned, title: t.title };
+        },
         close: async brief => {
           reportStep(brief || "Closing Appbar…", "appbar");
           win.AppbarController?.hidePanel?.();
+          state.appbarBrowser = null;
           state.chromeDirty = true;
           logs.push({ action: "browser.appbar.close()", ok: true });
           return { appbarOpen: false };
@@ -2139,6 +1660,9 @@ export class DesktopMode {
       },
     };
 
+    const attachedFiles = (state.chat.currentChips || [])
+      .filter(c => c.tooltip && !/^[a-z]+:\/\//i.test(c.tooltip))
+      .map(c => ({ name: c.cleanName || c.name, path: c.tooltip }));
     const extra = BrowserSDK.create({
       win,
       state,
@@ -2146,16 +1670,28 @@ export class DesktopMode {
       step: reportStep,
       sendContent: (cmd, args) => this._sendContentCommand(win, cmd, args, 6000),
     });
-    Object.assign(browserAPI, extra.namespaces);
+    const sys = DomainsSystem.create({
+      win,
+      state,
+      log: e => logs.push(e),
+      step: reportStep,
+      attachedFiles,
+    });
+    Object.assign(browserAPI, extra.namespaces, { search: sys.search });
 
     try {
-      const sandbox = Cu.Sandbox(Services.scriptSecurityManager.getSystemPrincipal(), {
+      const sandbox = Cu.Sandbox(Services.scriptSecurityManager.createNullPrincipal({}), {
         wantComponents: false,
-        wantGlobalProperties: ["URL", "URLSearchParams", "structuredClone"],
+        wantGlobalProperties: ["URL", "URLSearchParams", "TextEncoder", "TextDecoder", "structuredClone"],
       });
-      sandbox.browser = browserAPI;
-      sandbox.page = pageAPI;
-      sandbox.sdk = extra.sdk;
+      sandbox.browser = Cu.cloneInto(browserAPI, sandbox, { cloneFunctions: true });
+      sandbox.page = Cu.cloneInto(pageAPI, sandbox, { cloneFunctions: true });
+      sandbox.sdk = Cu.cloneInto(extra.sdk, sandbox, { cloneFunctions: true });
+      sandbox.fs = Cu.cloneInto(sys.fs, sandbox, { cloneFunctions: true });
+      sandbox.shell = Cu.cloneInto(sys.shell, sandbox, { cloneFunctions: true });
+      sandbox.memory = Cu.cloneInto(sys.memory, sandbox, { cloneFunctions: true });
+      sandbox.cron = Cu.cloneInto(sys.cron, sandbox, { cloneFunctions: true });
+      sandbox.mcp = Cu.cloneInto(sys.mcp, sandbox, { cloneFunctions: true });
       const chat = state.chat;
       chat.plan ||= [];
       chat.$state ||= {};
@@ -2228,6 +1764,14 @@ export class DesktopMode {
 
   static isAgentRunning(win) {
     return Boolean(this._getState(win).chat?.running);
+  }
+
+  static warmupLLM() {
+    return LLMTransport.warmup();
+  }
+
+  static getModelName() {
+    return LLMTransport.plannerModel;
   }
 
   static stopAgent(win) {
@@ -2649,10 +2193,11 @@ export class DesktopMode {
       `- Final replies: 1-2 sentence direct answer first. Supports LaTeX $...$ and [[chip:Name]].`,
       `Globals (always await):`,
       `- State: $state, plan.set(steps[]), plan.done(i,note), plan.add(step), plan.status()`,
-      `- Page: page.read(), page.observe(), page.click(target), page.type(target,text,{submit}), page.scroll("down"|"up"|"top"|"bottom"), page.hover(target), page.eval(fnOrCode), page.highlight(quotes), page.cite(phrase,quote)`,
+      `- Page: page.read(), observe({scope,query}), click(target), hover(target), type(target,text,{submit}), pressKey(key,mods?), select(target,val), check(target,bool), scroll(dir), waitFor(ms?), eval(fn), highlight(quotes), cite(phrase,quote), screenshot({chrome})`,
       `- Nav/Tabs: browser.navigate(url), back(), forward(), reload(), tabs.list(), tabs.open(url,{active}), tabs.target(iOrTitle), tabs.switch(iOrTitle), tabs.close(iOrTitle), tabs.pin(iOrTitle,bool), tabs.duplicate(i), tabs.mute(i)`,
-      `- UI: browser.sidebar.open("bookmarks"|"history"|"tabs"), sidebar.close(), sidebar.verticalTabs(bool), appbar.open(url?), appbar.close(), zoom.in()|out()|reset()|set(n), find(text), theme.set("dark"|"light"|"system"), clickChrome(selectorOrLabel)`,
-      `- Full browser (call sdk.help("ns") for methods): browser.bookmarks, history, sessions, themes, toolbar, addons, settings, passwords (autofill fills the page; secrets never returned), downloads, clipboard, prefs. Anything marked * needs user approval and may throw "Permission denied" - then report it, do not retry.`,
+      `- Background Search: browser.search.web(query,{maxResults,readTopPages,summarize}) searches & extracts pages invisibly without touching tabs.`,
+      `- UI & Full Browser (sdk.help("ns") for details): browser.sidebar, appbar, zoom, find, theme, clickChrome, bookmarks, history, sessions, themes, toolbar, addons, settings, passwords (blind autofill), downloads, clipboard, prefs, permissions.`,
+      `- System (sdk.help("ns")): fs (listAttached, readAttached, readText*, writeText*, list*), shell.run*, memory (search, remember), cron*, mcp*. Items with * require user approval.`,
     ].join("\n");
   }
 
@@ -2660,7 +2205,7 @@ export class DesktopMode {
     const str = String(text || "");
     const m =
       str.match(/```browser[^\n]*\n([\s\S]*?)```/i) ||
-      str.match(/```(?:js|javascript)[^\n]*\n([\s\S]*?(?:\b(?:browser|page|plan|sdk)\.[a-zA-Z]|\$state)[\s\S]*?)```/i) ||
+      str.match(/```(?:js|javascript)[^\n]*\n([\s\S]*?(?:\b(?:browser|page|plan|sdk|fs|shell|memory|cron|mcp)\.[a-zA-Z]|\$state)[\s\S]*?)```/i) ||
       (allowUnclosed
         ? str.match(/```(?:browser|js|javascript)[^\n]*\n([\s\S]*?(?:\b(?:browser|page|plan|sdk)\.[a-zA-Z]|\$state)[\s\S]*)$/i)
         : null);
@@ -2754,19 +2299,36 @@ export class DesktopMode {
     } else if (/^https?:|^about:|^file:/i.test(rawHref)) {
       tab = win.gBrowser.addTrustedTab(rawHref, { inBackground: false });
       win.gBrowser.selectedTab = tab;
-      await this._waitForTabReady(win, tab.linkedBrowser, 4800, true);
+      await new Promise(resolve => {
+        let doneTimer = win.setTimeout(resolve, 6000);
+        const onLoad = () => {
+          win.clearTimeout(doneTimer);
+          resolve();
+        };
+        tab.linkedBrowser?.addEventListener("load", onLoad, { capture: true, once: true });
+      });
+      await this._wait(win, 180);
     }
     if (tab?.linkedBrowser && targetQuote) {
       const state = this._getState(win);
       const prevTab = state.agentTab;
       state.agentTab = tab;
       try {
-        await this._sendContentCommand(
+        let res = await this._sendContentCommand(
           win,
           "highlight",
           { quotes: [targetQuote], scroll: true },
-          2000
+          2500
         );
+        if (!res?.result?.matched) {
+          await this._wait(win, 350);
+          await this._sendContentCommand(
+            win,
+            "highlight",
+            { quotes: [targetQuote], scroll: true },
+            2500
+          );
+        }
       } finally {
         state.agentTab = prevTab;
       }
@@ -2857,6 +2419,7 @@ export class DesktopMode {
     state.chat.readSomething = false;
     state.chat.sources = [];
     state.chat.pendingImages = [];
+    state.chat.currentChips = chips;
     state.ownsAgentTab = false;
     this._syncRunningStateUI(win);
 
@@ -3028,7 +2591,8 @@ export class DesktopMode {
           turn.browserRunning = false;
           turn.finalText = this._autoCite(
             cleanedContent.replace(fenceRe, "").trim() || cleanedContent,
-            state.chat.sources
+            state.chat.sources,
+            turn.userText
           );
           turn.conciseText = this._makeConciseResponse(turn.finalText);
           await this._syncResponseHighlights(win, turn);

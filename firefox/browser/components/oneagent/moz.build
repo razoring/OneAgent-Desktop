@@ -8,7 +8,11 @@ with Files("**"):
 JAR_MANIFESTS += ["jar.mn"]
 
 MOZ_SRC_FILES += [
+    "actors/OneAgentChild.sys.mjs",
+    "actors/OneAgentParent.sys.mjs",
     "core/LLMTransport.sys.mjs",
+    "runtime/BackgroundTargetPool.sys.mjs",
     "sdk/BrowserSDK.sys.mjs",
+    "sdk/DomainsSystem.sys.mjs",
     "ui/DesktopMode.sys.mjs",
 ]

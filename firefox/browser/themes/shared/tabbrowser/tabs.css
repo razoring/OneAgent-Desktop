@@ -3544,3 +3544,16 @@ toolbar:not(#TabsToolbar) #firefox-view-button {
   white-space: nowrap;
   width: 100%;
 }
+
+.tabbrowser-tab[oneagent-bg-active="true"] .tab-icon-stack::after {
+  content: "";
+  position: absolute;
+  inset-block-start: -1px;
+  inset-inline-end: -1px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--color-accent-primary, #60a5fa);
+  box-shadow: 0 0 0 2px var(--tab-selected-bgcolor, #1c1b22);
+  pointer-events: none;
+}

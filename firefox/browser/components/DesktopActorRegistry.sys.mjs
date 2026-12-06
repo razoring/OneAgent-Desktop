@@ -1115,6 +1115,21 @@ let JSWINDOWACTORS = {
     allFrames: true,
     safeForUntrustedWebProcess: true,
   },
+
+  OneAgent: {
+    parent: {
+      esModuleURI:
+        "moz-src:///browser/components/oneagent/actors/OneAgentParent.sys.mjs",
+    },
+    child: {
+      esModuleURI:
+        "moz-src:///browser/components/oneagent/actors/OneAgentChild.sys.mjs",
+    },
+    allFrames: true,
+    includeChrome: true,
+    safeForUntrustedWebProcess: true,
+    matches: ["*://*/*", "about:*", "chrome://*/*", "file://*/*", "data:*"],
+  },
 };
 
 export let DesktopActorRegistry = {

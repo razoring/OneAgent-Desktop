@@ -11,6 +11,7 @@ ChromeUtils.defineESModuleGetters(lazy, {
   Sanitizer: "resource:///modules/Sanitizer.sys.mjs",
   PREFERENCES_NAV_MAP:
     "moz-src:///browser/components/aiwindow/models/PreferencesNavMap.sys.mjs",
+  SitePermissions: "resource:///modules/SitePermissions.sys.mjs",
 });
 
 const PROTECTED_PREF_PREFIXES = [
@@ -64,6 +65,14 @@ const HELP = {
   downloads: "list() openManager()",
   clipboard: "writeText(str)",
   prefs: "get(k) set(k,v) reset(k) search(prefix)  (* protected prefixes need approval)",
+  permissions: "list(url) set(url, perm, 'allow'|'block'|'default')  (e.g. camera, microphone, geo, desktop-notification, popup)",
+  appbar: "list() open(url,{title,pinned,isMobile,select}) select(q) close(q) remove(q) pin(q,bool) reorder(from,to) toggleMobile(q) target(q) showCustomize() setVisible(bool)",
+  search: "web(query,{maxResults,readTopPages,summarize})  [runs in hidden pool; never touches active tab]",
+  fs: "listAttached() readAttached(name) readText(path)* writeText(path,str)* list(dir)*",
+  shell: "run(cmd,args[],{cwd,timeoutMs})*",
+  memory: "search(q) remember(fact,tags[])",
+  cron: "schedule({name,intervalMinutes,prompt})* list() remove(id)",
+  mcp: "listServers() callHttp(server,method,params)*",
 };
 
 /**
@@ -408,9 +417,37 @@ export class BrowserSDK {
         Services.prefs.getChildList(String(prefix)).slice(0, 40),
     };
 
+    const permissions = {
+      list: async url => {
+        const uri = Services.io.newURI(url);
+        const principal = Services.scriptSecurityManager.createContentPrincipal(uri, {});
+        return lazy.SitePermissions.getAllByPrincipal(principal).map(p => ({
+          id: p.id,
+          state: p.state,
+        }));
+      },
+      set: async (url, perm, stateVal = "allow") => {
+        const uri = Services.io.newURI(url);
+        const principal = Services.scriptSecurityManager.createContentPrincipal(uri, {});
+        const map = {
+          allow: lazy.SitePermissions.ALLOW,
+          block: lazy.SitePermissions.BLOCK,
+          default: lazy.SitePermissions.UNKNOWN,
+        };
+        const st = map[norm(stateVal)] ?? lazy.SitePermissions.UNKNOWN;
+        if (st === lazy.SitePermissions.UNKNOWN) {
+          lazy.SitePermissions.removeFromPrincipal(principal, perm);
+        } else {
+          lazy.SitePermissions.setForPrincipal(principal, perm, st);
+        }
+        ok("permissions.set", { perm, state: stateVal });
+        return { url, perm, state: stateVal };
+      },
+    };
+
     return {
       sdk,
-      namespaces: { bookmarks, history, sessions, themes, toolbar, addons, settings, passwords, downloads, clipboard, prefs },
+      namespaces: { bookmarks, history, sessions, themes, toolbar, addons, settings, passwords, downloads, clipboard, prefs, permissions },
     };
   }
 }
