@@ -4,6 +4,7 @@
 
 const PIP_URI = "chrome://browser/content/oneagent/desktop-pip.xhtml";
 import { LLMTransport } from "moz-src:///browser/components/oneagent/core/LLMTransport.sys.mjs";
+import { BrowserSDK } from "moz-src:///browser/components/oneagent/sdk/BrowserSDK.sys.mjs";
 
 const CURSOR_PATHS = {
   default: "M5 3l14 9.5-6.2 1.6 3.1 6-2.3 1.2-3.1-6L6 18.5z",
@@ -424,6 +425,16 @@ const CONTENT_BRIDGE_SCRIPT = function () {
         }
         const metrics = getElementMetrics(el, win);
         el.focus?.();
+        const utils = win.windowUtils;
+        if (utils && args.trusted !== false) {
+          try {
+            utils.sendMouseEvent("mousemove", metrics.cx, metrics.cy, 0, 0, 0);
+            utils.sendMouseEvent("mousedown", metrics.cx, metrics.cy, 0, 1, 0);
+            utils.sendMouseEvent("mouseup", metrics.cx, metrics.cy, 0, 1, 0);
+            sendAsyncMessage("OneAgent:Result", { id, ok: true, result: metrics });
+            return;
+          } catch (e) {}
+        }
         for (const type of ["pointerdown", "mousedown", "mouseup"]) {
           el.dispatchEvent(
             new win.MouseEvent(type, {
@@ -501,6 +512,36 @@ const CONTENT_BRIDGE_SCRIPT = function () {
           }
         }
         sendAsyncMessage("OneAgent:Result", { id, ok: true, result: metrics });
+        return;
+      }
+      if (cmd === "blindFill") {
+        const setVal = (el, v) => {
+          const d = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value");
+          d.set.call(el, v);
+          el.dispatchEvent(new win.Event("input", { bubbles: true }));
+          el.dispatchEvent(new win.Event("change", { bubbles: true }));
+        };
+        const pw = queryAllDeep(doc, "input[type='password']")[0];
+        if (!pw) {
+          sendAsyncMessage("OneAgent:Result", { id, ok: false, error: "No password field" });
+          return;
+        }
+        const user = queryAllDeep(
+          doc,
+          "input[type='email'], input[type='text'], input[autocomplete='username'], input:not([type])"
+        ).find(i => i.compareDocumentPosition(pw) & 4);
+        if (user && args.username) {
+          setVal(user, args.username);
+        }
+        setVal(pw, args.password);
+        if (args.submit) {
+          if (pw.form?.requestSubmit) {
+            pw.form.requestSubmit();
+          } else {
+            pw.form?.submit();
+          }
+        }
+        sendAsyncMessage("OneAgent:Result", { id, ok: true });
         return;
       }
       if (cmd === "scroll") {
@@ -1904,39 +1945,6 @@ export class DesktopMode {
           return { theme: m };
         },
       },
-      prefs: {
-        get: name => {
-          const t = Services.prefs.getPrefType(name);
-          if (t === Services.prefs.PREF_BOOL) {
-            return Services.prefs.getBoolPref(name);
-          }
-          if (t === Services.prefs.PREF_INT) {
-            return Services.prefs.getIntPref(name);
-          }
-          if (t === Services.prefs.PREF_STRING) {
-            return Services.prefs.getStringPref(name);
-          }
-          return null;
-        },
-        set: (name, value) => {
-          if (typeof value === "boolean") {
-            Services.prefs.setBoolPref(name, value);
-          } else if (typeof value === "number") {
-            Services.prefs.setIntPref(name, Math.round(value));
-          } else {
-            Services.prefs.setStringPref(name, String(value));
-          }
-          state.chromeDirty = true;
-          logs.push({ action: `browser.prefs.set(${JSON.stringify(name)}, ${JSON.stringify(value)})`, ok: true });
-          return { [name]: value };
-        },
-        reset: name => {
-          Services.prefs.clearUserPref(name);
-          state.chromeDirty = true;
-          logs.push({ action: `browser.prefs.reset(${JSON.stringify(name)})`, ok: true });
-          return { reset: name };
-        },
-      },
       clickChrome: async (target, brief) => {
         const doc = win.document;
         let el = null;
@@ -1990,6 +1998,15 @@ export class DesktopMode {
       },
     };
 
+    const extra = BrowserSDK.create({
+      win,
+      state,
+      log: e => logs.push(e),
+      step: reportStep,
+      sendContent: (cmd, args) => this._sendContentCommand(win, cmd, args, 6000),
+    });
+    Object.assign(browserAPI, extra.namespaces);
+
     try {
       const sandbox = Cu.Sandbox(Services.scriptSecurityManager.getSystemPrincipal(), {
         wantComponents: false,
@@ -1997,6 +2014,7 @@ export class DesktopMode {
       });
       sandbox.browser = browserAPI;
       sandbox.page = pageAPI;
+      sandbox.sdk = extra.sdk;
       const chat = state.chat;
       chat.plan ||= [];
       chat.$state ||= {};
@@ -2488,7 +2506,8 @@ export class DesktopMode {
       `- State: $state, plan.set(steps[]), plan.done(i,note), plan.add(step), plan.status()`,
       `- Page: page.read(), page.observe(), page.click(target), page.type(target,text,{submit}), page.scroll("down"|"up"|"top"|"bottom"), page.hover(target), page.eval(fnOrCode), page.highlight(quotes), page.cite(phrase,quote)`,
       `- Nav/Tabs: browser.navigate(url), back(), forward(), reload(), tabs.list(), tabs.open(url,{active}), tabs.target(iOrTitle), tabs.switch(iOrTitle), tabs.close(iOrTitle), tabs.pin(iOrTitle,bool), tabs.duplicate(i), tabs.mute(i)`,
-      `- UI: browser.sidebar.open("bookmarks"|"history"|"tabs"), sidebar.close(), sidebar.verticalTabs(bool), appbar.open(url?), appbar.close(), zoom.in()|out()|reset()|set(n), find(text), theme.set("dark"|"light"|"system"), prefs.get(k)|set(k,v)|reset(k), clickChrome(selectorOrLabel)`,
+      `- UI: browser.sidebar.open("bookmarks"|"history"|"tabs"), sidebar.close(), sidebar.verticalTabs(bool), appbar.open(url?), appbar.close(), zoom.in()|out()|reset()|set(n), find(text), theme.set("dark"|"light"|"system"), clickChrome(selectorOrLabel)`,
+      `- Full browser (call sdk.help("ns") for methods): browser.bookmarks, history, sessions, themes, toolbar, addons, settings, passwords (autofill fills the page; secrets never returned), downloads, clipboard, prefs. Anything marked * needs user approval and may throw "Permission denied" - then report it, do not retry.`,
     ].join("\n");
   }
 

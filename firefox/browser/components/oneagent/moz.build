@@ -9,5 +9,6 @@ JAR_MANIFESTS += ["jar.mn"]
 
 MOZ_SRC_FILES += [
     "core/LLMTransport.sys.mjs",
+    "sdk/BrowserSDK.sys.mjs",
     "ui/DesktopMode.sys.mjs",
 ]
