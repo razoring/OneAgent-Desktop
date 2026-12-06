@@ -67,7 +67,7 @@ const HELP = {
   prefs: "get(k) set(k,v) reset(k) search(prefix)  (* protected prefixes need approval)",
   permissions: "list(url) set(url, perm, 'allow'|'block'|'default')  (e.g. camera, microphone, geo, desktop-notification, popup)",
   appbar: "list() open(url,{title,pinned,isMobile,select}) select(q) close(q) remove(q) pin(q,bool) reorder(from,to) toggleMobile(q) target(q) showCustomize() setVisible(bool)",
-  search: "web(query,{maxResults,readTopPages,summarize})  [runs in hidden pool; never touches active tab]",
+  search: "web(query,{mode:'explore'|'links',maxResults,readTopPages,budgetMs,summarize})  [instant: <1s links, <2s explore; pass higher budgetMs for deep reads]",
   fs: "listAttached() readAttached(name) readText(path)* writeText(path,str)* list(dir)*",
   shell: "run(cmd,args[],{cwd,timeoutMs})*",
   memory: "search(q) remember(fact,tags[])",

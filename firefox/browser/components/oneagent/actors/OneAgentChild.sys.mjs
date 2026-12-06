@@ -36,6 +36,7 @@ export class OneAgentChild extends JSWindowActorChild {
     super();
     this._elToRef = new WeakMap();
     this._refToEl = new Map();
+    this._styledWins = new WeakSet();
     this._nextId = 0;
   }
 
@@ -339,12 +340,28 @@ export class OneAgentChild extends JSWindowActorChild {
     if (!cleanQuotes.length || !(doc.body || doc.documentElement)) {
       return 0;
     }
-    let styleEl = doc.getElementById("oneagent-highlight-style");
-    if (!styleEl) {
-      styleEl = doc.createElement("style");
-      styleEl.id = "oneagent-highlight-style";
-      styleEl.textContent = `::highlight(oneagent-source){background-color:rgba(250,204,21,0.38);color:inherit;border-radius:2px;} mark[data-oneagent-highlight]{background-color:rgba(250,204,21,0.38);color:inherit;border-radius:2px;padding:0 1px;}`;
-      (doc.head || doc.documentElement).appendChild(styleEl);
+    if (!this._styledWins.has(win)) {
+      this._styledWins.add(win);
+      const css = `::highlight(oneagent-source){background-color:rgba(250,204,21,0.45)!important;color:inherit!important;border-radius:2px;} mark[data-oneagent-highlight]{background-color:rgba(250,204,21,0.45)!important;color:inherit!important;border-radius:2px;padding:0 1px;}`;
+      let loaded = false;
+      try {
+        const utils = win.windowUtils;
+        if (utils?.loadSheetUsingURIString) {
+          utils.loadSheetUsingURIString(
+            `data:text/css;charset=utf-8,${encodeURIComponent(css)}`,
+            utils.USER_SHEET
+          );
+          loaded = true;
+        }
+      } catch (e) {}
+      if (!loaded && !doc.getElementById("oneagent-highlight-style")) {
+        try {
+          const styleEl = doc.createElement("style");
+          styleEl.id = "oneagent-highlight-style";
+          styleEl.textContent = css;
+          (doc.head || doc.documentElement).appendChild(styleEl);
+        } catch (e) {}
+      }
     }
     const { norm, map } = this._buildTextIndex(doc);
     const ranges = [];

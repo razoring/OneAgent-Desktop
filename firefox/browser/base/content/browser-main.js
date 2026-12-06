@@ -397,7 +397,7 @@
 
       function renderInlineRich(text, chipMap) {
         const frag = document.createDocumentFragment();
-        const tokenRe = /(\[\[chip:([^\]]+)\]\]|\*\*([^*\n]+)\*\*|~~([^~\n]+)~~|\+\+([^+\n]+)\+\+|`([^`\n]+)`|\[([^\]]+)\]\(([^()\s]+(?:\([^()\s]*\)[^()\s]*)*)\)|\\\((.+?)\\\)|\$([^$\n]+)\$|\*([^*\n]+)\*)/g;
+        const tokenRe = /(\[\[chip:([^\]]+)\]\]|\*\*([^*\n]+)\*\*|__([^_\n]+)__|~~([^~\n]+)~~|\+\+([^+\n]+)\+\+|`([^`\n]+)`|\[([^\]]+)\]\(([^()\s]+(?:\([^()\s]*\)[^()\s]*)*)\)|\\\((.+?)\\\)|\$([^$\n]+)\$|\*([^*\n]+)\*)/g;
         let last = 0;
         for (const m of text.matchAll(tokenRe)) {
           if (m.index > last) {
@@ -410,25 +410,25 @@
               tooltip: m[2],
             };
             frag.append(createChipElement(c.iconSrc, c.name, c.tooltip));
-          } else if (m[3] !== undefined) {
+          } else if (m[3] !== undefined || m[4] !== undefined) {
             const el = document.createElement("strong");
-            el.textContent = m[3];
-            frag.append(el);
-          } else if (m[4] !== undefined) {
-            const el = document.createElement("s");
-            el.textContent = m[4];
+            el.textContent = m[3] ?? m[4];
             frag.append(el);
           } else if (m[5] !== undefined) {
-            const el = document.createElement("u");
+            const el = document.createElement("s");
             el.textContent = m[5];
             frag.append(el);
           } else if (m[6] !== undefined) {
-            const el = document.createElement("code");
+            const el = document.createElement("u");
             el.textContent = m[6];
             frag.append(el);
           } else if (m[7] !== undefined) {
-            const anchorText = m[7];
-            const href = m[8];
+            const el = document.createElement("code");
+            el.textContent = m[7];
+            frag.append(el);
+          } else if (m[8] !== undefined) {
+            const anchorText = m[8];
+            const href = m[9];
             const a = document.createElement("a");
             a.textContent = anchorText;
             a.href = href;
@@ -440,11 +440,11 @@
               window.DesktopMode?.openSourceLink?.(window, href, anchorText);
             });
             frag.append(a);
-          } else if (m[9] !== undefined || m[10] !== undefined) {
-            frag.append(renderLatex(m[9] ?? m[10], false));
-          } else if (m[11] !== undefined) {
+          } else if (m[10] !== undefined || m[11] !== undefined) {
+            frag.append(renderLatex(m[10] ?? m[11], false));
+          } else if (m[12] !== undefined) {
             const el = document.createElement("em");
-            el.textContent = m[11];
+            el.textContent = m[12];
             frag.append(el);
           }
           last = m.index + m[0].length;

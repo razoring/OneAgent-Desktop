@@ -89,6 +89,137 @@ class CronStore {
   }
 }
 
+const SERP_CACHE = new Map();
+const STOP_NAV = /^(next|prev|previous|more|images|videos|news|maps|shopping|sign in|login|privacy|terms|settings|help|about|cached|feedback)$/i;
+
+function unwrapRedirect(rawHref, baseUrl) {
+  let abs;
+  try {
+    abs = new URL(rawHref, baseUrl);
+  } catch (e) {
+    return null;
+  }
+  if (abs.protocol !== "http:" && abs.protocol !== "https:") {
+    return null;
+  }
+  const baseHost = new URL(baseUrl).hostname.replace(/^www\./, "");
+  const hrefHost = abs.hostname.replace(/^www\./, "");
+  if (hrefHost === baseHost || hrefHost.endsWith("." + baseHost)) {
+    for (const k of ["uddg", "u", "url", "q", "dest", "target", "r"]) {
+      const v = abs.searchParams.get(k);
+      if (v && /^https?:\/\//i.test(v)) {
+        try {
+          return new URL(v);
+        } catch (e) {}
+      }
+    }
+    return null;
+  }
+  return abs;
+}
+
+/**
+ * Engine-agnostic heuristic SERP extractor: identifies repeating result-card
+ * containers, headings, and query overlap without any engine-specific CSS selectors.
+ */
+export function extractSerpHeuristic(doc, baseUrl, query, maxResults = 6) {
+  for (const el of doc.querySelectorAll("script, style, noscript, svg, template, header, nav, footer")) {
+    el.remove();
+  }
+  const qTokens = String(query || "")
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(w => w.length > 2);
+  const candidates = [];
+  const seenUrls = new Set();
+
+  for (const a of doc.querySelectorAll("a[href]")) {
+    const targetUrl = unwrapRedirect(a.getAttribute("href"), baseUrl);
+    if (!targetUrl) {
+      continue;
+    }
+    const title = (a.textContent || "").replace(/\s+/g, " ").trim();
+    if (title.length < 4 || STOP_NAV.test(title)) {
+      continue;
+    }
+    const normKey = `${targetUrl.origin}${targetUrl.pathname.replace(/\/+$/, "")}${targetUrl.search}`.toLowerCase();
+    if (seenUrls.has(normKey)) {
+      continue;
+    }
+
+    // Walk up 1..4 levels to locate the repeating result block
+    let card = a.parentElement;
+    let bestCard = null;
+    let repeating = false;
+    for (let depth = 0; depth < 4 && card && card !== doc.body; depth++) {
+      const txtLen = (card.textContent || "").trim().length;
+      const extHosts = new Set();
+      for (const link of card.querySelectorAll("a[href]")) {
+        const u = unwrapRedirect(link.getAttribute("href"), baseUrl);
+        if (u) {
+          extHosts.add(u.hostname);
+        }
+      }
+      if (extHosts.size >= 1 && extHosts.size <= 3 && txtLen >= 25 && txtLen <= 950) {
+        bestCard = card;
+        const parent = card.parentElement;
+        if (parent) {
+          let sameTagSiblings = 0;
+          for (const sib of parent.children) {
+            if (sib.tagName === card.tagName && sib.querySelector("a[href]")) {
+              sameTagSiblings++;
+            }
+          }
+          if (sameTagSiblings >= 3) {
+            repeating = true;
+            break;
+          }
+        }
+      }
+      card = card.parentElement;
+    }
+
+    let score = 0;
+    if (repeating) {
+      score += 6;
+    }
+    if (a.closest("h1, h2, h3, h4, [role='heading']")) {
+      score += 4;
+    }
+    if (title.split(/\s+/).length >= 3 && title.length <= 140) {
+      score += 2;
+    }
+    const cardText = ((bestCard || a.parentElement)?.textContent || "").replace(/\s+/g, " ").trim();
+    const hay = `${title} ${targetUrl.href} ${cardText}`.toLowerCase();
+    for (const tok of qTokens) {
+      if (hay.includes(tok)) {
+        score += 1.5;
+      }
+    }
+    if (score < 3) {
+      continue;
+    }
+
+    seenUrls.add(normKey);
+    const snippet = cardText
+      .replace(title, "")
+      .replace(targetUrl.hostname, "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 240);
+    candidates.push({
+      title: title.slice(0, 140),
+      url: targetUrl.href,
+      snippet,
+      score,
+      order: candidates.length,
+    });
+  }
+
+  candidates.sort((a, b) => (b.score - a.score) || (a.order - b.order));
+  return candidates.slice(0, maxResults).map(({ title, url, snippet }) => ({ title, url, snippet }));
+}
+
 export class DomainsSystem {
   static create(ctx) {
     const { win, state, log, step, attachedFiles = [] } = ctx;
@@ -239,26 +370,136 @@ export class DomainsSystem {
     };
 
     const search = {
-      web: async (query, { maxResults = 4, readTopPages = 3, summarize = false } = {}) => {
-        step(`Searching web in background: "${String(query).slice(0, 40)}"…`, "search");
-        const serpUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`;
-        const serpRes = await fetch(serpUrl, { headers: { "User-Agent": "Mozilla/5.0" } });
-        const doc = new DOMParser().parseFromString(await serpRes.text(), "text/html");
-        const targets = [];
-        for (const a of doc.querySelectorAll("a.result__a, a.result__url")) {
-          const href = a.getAttribute("href");
-          if (href && /^https?:\/\//i.test(href) && !targets.some(t => t.url === href)) {
-            targets.push({ title: a.textContent.trim() || href, url: href });
+      web: async (
+        query,
+        {
+          mode,
+          maxResults = 5,
+          readTopPages = mode === "links" ? 0 : 3,
+          budgetMs,
+          summarize = false,
+        } = {}
+      ) => {
+        const linksOnly = mode === "links" || readTopPages === 0;
+        const totalBudget = Number(budgetMs) || (linksOnly ? 950 : 1900);
+        const t0 = Date.now();
+        step(
+          `Searching web${linksOnly ? " (links)" : ""}: "${String(query).slice(0, 36)}"…`,
+          "search"
+        );
+
+        const cacheKey = `${query.trim().toLowerCase()}|${maxResults}`;
+        let targets = null;
+        const cached = SERP_CACHE.get(cacheKey);
+        if (cached && Date.now() - cached.ts < 60000) {
+          targets = cached.targets;
+        }
+
+        const fetchSerp = async (url, ms) => {
+          const ctl = new AbortController();
+          const tid = setTimeout(() => ctl.abort(), Math.max(250, ms));
+          try {
+            const res = await fetch(url, {
+              headers: {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:138.0) Gecko/20100101 Firefox/138.0",
+              },
+              signal: ctl.signal,
+            });
+            if (!res.ok) {
+              return [];
+            }
+            const doc = new DOMParser().parseFromString(await res.text(), "text/html");
+            return extractSerpHeuristic(doc, res.url || url, query, maxResults);
+          } catch (e) {
+            return [];
+          } finally {
+            clearTimeout(tid);
           }
-          if (targets.length >= maxResults) {
-            break;
+        };
+
+        if (!targets) {
+          const serpUrls = [];
+          try {
+            const defUri = Services.search?.getDefault?.()?.getSubmission(query, null, "search")?.uri?.spec;
+            if (defUri && /^https?:\/\//i.test(defUri)) {
+              serpUrls.push(defUri);
+            }
+          } catch (e) {}
+          const ddgHtml = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`;
+          const ddgLite = `https://lite.duckduckgo.com/lite/?q=${encodeURIComponent(query)}`;
+          for (const u of [ddgHtml, ddgLite]) {
+            if (!serpUrls.includes(u)) {
+              serpUrls.push(u);
+            }
+          }
+
+          // Try default engine first; if non-DDG, hedge with DDG HTML after 280ms so JS-gated engines never blow the 1s budget
+          const serpBudget = linksOnly ? totalBudget - 40 : Math.min(900, Math.round(totalBudget * 0.48));
+          const firstUrl = serpUrls[0];
+          const isDdg = /duckduckgo\.com/i.test(firstUrl);
+          if (isDdg) {
+            targets = await fetchSerp(firstUrl, serpBudget);
+          } else {
+            const raceCtl = new AbortController();
+            const firstPromise = fetchSerp(firstUrl, Math.round(serpBudget * 0.7));
+            let hedgeStarted = false;
+            const hedgePromise = new Promise(resolve => {
+              const tid = setTimeout(() => {
+                if (raceCtl.signal.aborted) {
+                  resolve([]);
+                  return;
+                }
+                hedgeStarted = true;
+                const left = serpBudget - (Date.now() - t0);
+                resolve(left > 200 ? fetchSerp(ddgHtml, left) : []);
+              }, 280);
+              raceCtl.signal.addEventListener("abort", () => clearTimeout(tid), { once: true });
+            });
+            const primary = await firstPromise;
+            if (primary.length >= 2) {
+              raceCtl.abort();
+              targets = primary;
+            } else {
+              const fallback = await hedgePromise;
+              targets = fallback.length >= primary.length ? fallback : primary;
+              if (!targets.length && !hedgeStarted) {
+                const left = serpBudget - (Date.now() - t0);
+                if (left > 200) {
+                  targets = await fetchSerp(ddgHtml, left);
+                }
+              }
+            }
+          }
+          if (targets.length) {
+            SERP_CACHE.set(cacheKey, { ts: Date.now(), targets });
+            if (SERP_CACHE.size > 32) {
+              SERP_CACHE.delete(SERP_CACHE.keys().next().value);
+            }
           }
         }
-        const pages = await Promise.all(
-          targets.slice(0, readTopPages).map(t => BackgroundTargetPool.extractUrl(t.url))
-        );
-        for (const p of pages) {
-          if (p.text) {
+
+        let pages = [];
+        const remaining = totalBudget - (Date.now() - t0);
+        if (!linksOnly && targets.length && remaining > 200) {
+          const exploreCtl = new AbortController();
+          const deadlineId = setTimeout(() => exploreCtl.abort(), remaining);
+          try {
+            const settled = await Promise.allSettled(
+              targets.slice(0, readTopPages).map(t =>
+                BackgroundTargetPool.extractUrl(t.url, {
+                  timeoutMs: remaining,
+                  allowBrowser: totalBudget >= 2400,
+                  signal: exploreCtl.signal,
+                })
+              )
+            );
+            pages = settled
+              .filter(r => r.status === "fulfilled" && r.value?.text)
+              .map(r => r.value);
+          } finally {
+            clearTimeout(deadlineId);
+          }
+          for (const p of pages) {
             const list = (state.chat.sources ||= []);
             list.push({ url: p.url, title: p.title, text: p.text });
             if (list.length > 8) {
@@ -266,11 +507,11 @@ export class DomainsSystem {
             }
           }
         }
+
         let digest = null;
-        if (summarize && pages.some(p => p.text)) {
+        if (summarize && pages.length) {
           const body = pages
-            .filter(p => p.text)
-            .map(p => `### ${p.title} (${p.url})\n${p.text.slice(0, 3000)}`)
+            .map(p => `### ${p.title} (${p.url})\n${p.text.slice(0, 2500)}`)
             .join("\n\n");
           const r = await LLMTransport.stream({
             role: "fast",
@@ -282,8 +523,11 @@ export class DomainsSystem {
           });
           digest = r.content;
         }
-        ok("browser.search.web", { results: targets.length, read: pages.filter(p => p.text).length });
+
+        const elapsedMs = Date.now() - t0;
+        ok("browser.search.web", { results: targets.length, read: pages.length, elapsedMs });
         return {
+          elapsedMs,
           results: targets,
           pages: pages.map(p => ({ url: p.url, title: p.title, text: p.text.slice(0, 3500) })),
           ...(digest ? { digest } : {}),
