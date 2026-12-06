@@ -2360,6 +2360,7 @@ pref("browser.oneagent.llm.keepAlive", "30m");
 pref("browser.oneagent.llm.numCtx", 16384);
 pref("browser.oneagent.llm.maxPredict", 2048);
 pref("browser.oneagent.llm.thinkEnabled", true);
+pref("browser.oneagent.llm.vision", true);
 pref("browser.oneagent.llm.thinkBudgetChars", 3500);
 pref("browser.oneagent.llm.prefillTimeoutMs", 120000);
 pref("browser.oneagent.llm.idleChunkTimeoutMs", 30000);

@@ -118,6 +118,22 @@ export class LLMTransport {
     const budget = pref.i("thinkBudgetChars", 3500);
     const maxPredict = pref.i("maxPredict", 2048);
 
+    if (provider === "openai") {
+      messages = messages.map(m =>
+        m.images?.length
+          ? {
+              role: m.role,
+              content: [
+                { type: "text", text: m.content },
+                ...m.images.map(b => ({
+                  type: "image_url",
+                  image_url: { url: `data:image/jpeg;base64,${b}` },
+                })),
+              ],
+            }
+          : m
+      );
+    }
     const headers = { "Content-Type": "application/json" };
     const apiKey = pref.s("apiKey", "");
     if (apiKey) {
