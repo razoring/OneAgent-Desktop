@@ -2350,6 +2350,24 @@ pref("browser.titlebar.header.enabled", true);
 // for the current orientation.
 pref("sidebar.visibility", "always-show");
 pref("browser.appbar.enabled", true);
+// OneAgent LLM & runtime configuration
+pref("browser.oneagent.llm.provider", "ollama");
+pref("browser.oneagent.llm.endpoint", "http://127.0.0.1:11434");
+pref("browser.oneagent.llm.apiKey", "");
+pref("browser.oneagent.llm.plannerModel", "gemma4:e4b");
+pref("browser.oneagent.llm.fastModel", "");
+pref("browser.oneagent.llm.keepAlive", "30m");
+pref("browser.oneagent.llm.numCtx", 16384);
+pref("browser.oneagent.llm.maxPredict", 2048);
+pref("browser.oneagent.llm.thinkEnabled", true);
+pref("browser.oneagent.llm.thinkBudgetChars", 3500);
+pref("browser.oneagent.llm.prefillTimeoutMs", 120000);
+pref("browser.oneagent.llm.idleChunkTimeoutMs", 30000);
+pref("browser.oneagent.llm.maxRetries", 3);
+pref("browser.oneagent.runtime.maxRounds", 25);
+pref("browser.oneagent.runtime.scriptTimeoutMs", 30000);
+pref("browser.oneagent.runtime.taskTtlMs", 300000);
+pref("browser.oneagent.fs.allowedRoots", "[]");
 pref("browser.appbar.warnOnClose", true);
 pref("browser.appbar.defaultMobile", true);
 // Sidebar UI state is stored per-window via session restore. Use this pref

@@ -83,10 +83,16 @@
             <html:img src="chrome://global/skin/icons/arrow-down-12.svg" alt=""/>
           </html:button>
         </html:div>
-        <html:button id="desktop-chat-top-browser-btn" class="desktop-header-pill-btn" type="button">
-          <html:img src="chrome://browser/skin/tab.svg" alt=""/>
-          <html:span>Switch to Browser</html:span>
-        </html:button>
+        <html:div class="desktop-header-right">
+          <html:button id="desktop-chat-export-btn" class="desktop-header-pill-btn" type="button" title="Download conversation thread for debugging">
+            <html:img src="chrome://browser/skin/downloads/downloads.svg" alt=""/>
+            <html:span>Export Debug</html:span>
+          </html:button>
+          <html:button id="desktop-chat-top-browser-btn" class="desktop-header-pill-btn" type="button">
+            <html:img src="chrome://browser/skin/tab.svg" alt=""/>
+            <html:span>Switch to Browser</html:span>
+          </html:button>
+        </html:div>
       </html:header>
       <html:div id="desktop-chat-messages">
         <html:div class="desktop-chat-thread" id="desktop-chat-thread"/>

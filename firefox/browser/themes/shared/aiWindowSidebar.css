@@ -396,7 +396,8 @@
   flex-shrink: 0;
 }
 
-.desktop-header-left {
+.desktop-header-left,
+.desktop-header-right {
   display: flex;
   align-items: center;
   gap: 6px;
@@ -564,13 +565,10 @@
 }
 
 .agent-cursor-overlay {
+  display: none !important;
   position: absolute;
   z-index: 120;
   pointer-events: none;
-  transition:
-    left 420ms cubic-bezier(0.22, 1, 0.36, 1),
-    top 420ms cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 180ms ease;
 }
 
 .agent-cursor-overlay[hidden] {

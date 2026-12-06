@@ -8,5 +8,6 @@ with Files("**"):
 JAR_MANIFESTS += ["jar.mn"]
 
 MOZ_SRC_FILES += [
+    "core/LLMTransport.sys.mjs",
     "ui/DesktopMode.sys.mjs",
 ]

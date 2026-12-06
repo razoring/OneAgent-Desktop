@@ -179,12 +179,20 @@
         insertNotchChip(favicon, label, url);
       }
 
+      function syncNotchHeight() {
+        if (!notchPillContent || !tabbox) {
+          return;
+        }
+        const h = Math.max(
+          32,
+          Math.ceil(Math.max(notchPillContent.scrollHeight, notchPillContent.getBoundingClientRect().height))
+        );
+        tabbox.style.setProperty("--notch-field-h", `${h}px`);
+        tabbox.style.setProperty("--notch-pill-h", `${h + 12}px`);
+      }
+
       if (notchPillContent) {
-        new ResizeObserver(() => {
-          const h = Math.max(32, Math.round(notchPillContent.getBoundingClientRect().height));
-          tabbox.style.setProperty("--notch-field-h", `${h}px`);
-          tabbox.style.setProperty("--notch-pill-h", `${h + 12}px`);
-        }).observe(notchPillContent);
+        new ResizeObserver(syncNotchHeight).observe(notchPillContent);
       }
 
       function openNotch() {
@@ -388,7 +396,7 @@
 
       function renderInlineRich(text, chipMap) {
         const frag = document.createDocumentFragment();
-        const tokenRe = /(\[\[chip:([^\]]+)\]\]|\*\*([^*\n]+)\*\*|~~([^~\n]+)~~|\+\+([^+\n]+)\+\+|`([^`\n]+)`|\[([^\]]+)\]\(([^)]+)\)|\\\((.+?)\\\)|\$([^$\n]+)\$|\*([^*\n]+)\*)/g;
+        const tokenRe = /(\[\[chip:([^\]]+)\]\]|\*\*([^*\n]+)\*\*|~~([^~\n]+)~~|\+\+([^+\n]+)\+\+|`([^`\n]+)`|\[([^\]]+)\]\(([^()\s]+(?:\([^()\s]*\)[^()\s]*)*)\)|\\\((.+?)\\\)|\$([^$\n]+)\$|\*([^*\n]+)\*)/g;
         let last = 0;
         for (const m of text.matchAll(tokenRe)) {
           if (m.index > last) {
@@ -418,9 +426,18 @@
             el.textContent = m[6];
             frag.append(el);
           } else if (m[7] !== undefined) {
+            const anchorText = m[7];
+            const href = m[8];
             const a = document.createElement("a");
-            a.textContent = m[7];
-            a.href = m[8];
+            a.textContent = anchorText;
+            a.href = href;
+            a.className = "oneagent-source-link";
+            a.title = href;
+            a.addEventListener("click", e => {
+              e.preventDefault();
+              e.stopPropagation();
+              window.DesktopMode?.openSourceLink?.(window, href, anchorText);
+            });
             frag.append(a);
           } else if (m[9] !== undefined || m[10] !== undefined) {
             frag.append(renderLatex(m[9] ?? m[10], false));
@@ -454,6 +471,9 @@
           closeBtn.addEventListener("click", () => {
             container.hidden = true;
             container.replaceChildren();
+            if (container === notchResponse) {
+              syncNotchHeight();
+            }
           });
           header.append(title, closeBtn);
           container.append(header);
@@ -550,15 +570,20 @@
         }
         flushList();
         container.hidden = false;
+        if (container === notchResponse) {
+          syncNotchHeight();
+        }
       }
 
       function renderMockResponse(mdText, chipMap) {
         renderRichContainer(notchResponse, mdText, chipMap, { withHeader: true });
       }
 
-      function sendPromptFromInput(inputEl = getActiveInput()) {
+      function sendPromptFromInput(inputEl = getActiveInput(), { allowStop = false } = {}) {
         if (window.DesktopMode?.isAgentRunning?.(window)) {
-          window.DesktopMode.stopAgent(window);
+          if (allowStop) {
+            window.DesktopMode.stopAgent(window);
+          }
           return;
         }
         if (!inputEl) {
@@ -607,6 +632,7 @@
           if (notchResponse) {
             notchResponse.hidden = true;
             notchResponse.replaceChildren();
+            syncNotchHeight();
           }
         },
         createChipElement,
@@ -616,7 +642,7 @@
       };
 
       notchSendBtn?.addEventListener("click", () => {
-        sendPromptFromInput(notchInput);
+        sendPromptFromInput(notchInput, { allowStop: true });
       });
 
       function toggleOptionsMenu(anchorBtn) {
