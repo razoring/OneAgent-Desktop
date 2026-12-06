@@ -525,11 +525,19 @@ export class DomainsSystem {
         }
 
         const elapsedMs = Date.now() - t0;
-        ok("browser.search.web", { results: targets.length, read: pages.length, elapsedMs });
+        const outPages = pages.map(p => ({ url: p.url, title: p.title, text: p.text.slice(0, 3500) }));
+        ok("browser.search.web", {
+          results: targets.length,
+          read: pages.length,
+          elapsedMs,
+          ...(outPages.length
+            ? { preview: outPages.map(p => ({ url: p.url, title: p.title, excerpt: p.text.slice(0, 700) })) }
+            : { results: targets }),
+        });
         return {
           elapsedMs,
           results: targets,
-          pages: pages.map(p => ({ url: p.url, title: p.title, text: p.text.slice(0, 3500) })),
+          pages: outPages,
           ...(digest ? { digest } : {}),
         };
       },
