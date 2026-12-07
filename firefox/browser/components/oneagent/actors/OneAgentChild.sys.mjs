@@ -37,6 +37,7 @@ export class OneAgentChild extends JSWindowActorChild {
     this._elToRef = new WeakMap();
     this._refToEl = new Map();
     this._styledWins = new WeakSet();
+    this._highlightRanges = new WeakMap();
     this._nextId = 0;
   }
 
@@ -278,9 +279,36 @@ export class OneAgentChild extends JSWindowActorChild {
     };
   }
 
+  _getTargetSelection(win) {
+    try {
+      const selCtrl = win?.docShell
+        ?.QueryInterface(Ci.nsIInterfaceRequestor)
+        ?.getInterface(Ci.nsISelectionDisplay)
+        ?.QueryInterface(Ci.nsISelectionController);
+      return {
+        selCtrl,
+        targetSel: selCtrl?.getSelection(Ci.nsISelectionController.SELECTION_TARGET_TEXT) || null,
+      };
+    } catch (e) {
+      return { selCtrl: null, targetSel: null };
+    }
+  }
+
   _clearHighlights(doc, win) {
     try {
       win.CSS?.highlights?.delete("oneagent-source");
+    } catch (e) {}
+    try {
+      const { targetSel } = this._getTargetSelection(win);
+      const prev = this._highlightRanges.get(win);
+      if (targetSel && prev?.length) {
+        for (const r of prev) {
+          try {
+            targetSel.removeRange(r);
+          } catch (e) {}
+        }
+      }
+      this._highlightRanges.delete(win);
     } catch (e) {}
     try {
       for (const mk of doc.querySelectorAll("mark[data-oneagent-highlight]")) {
@@ -293,11 +321,57 @@ export class OneAgentChild extends JSWindowActorChild {
     } catch (e) {}
   }
 
-  _buildTextIndex(doc) {
+  _buildTextIndex(doc, win) {
+    const visCache = new WeakMap();
+    const isVisibleEl = el => {
+      if (!el) {
+        return false;
+      }
+      if (visCache.has(el)) {
+        return visCache.get(el);
+      }
+      let cur = el;
+      let ok = true;
+      const chain = [];
+      while (cur && cur.nodeType === 1) {
+        if (visCache.has(cur)) {
+          ok = visCache.get(cur);
+          break;
+        }
+        chain.push(cur);
+        const tag = cur.tagName?.toLowerCase();
+        if (
+          tag === "script" ||
+          tag === "style" ||
+          tag === "noscript" ||
+          tag === "template" ||
+          tag === "textarea" ||
+          tag === "input" ||
+          cur.hidden
+        ) {
+          ok = false;
+          break;
+        }
+        const st = win?.getComputedStyle?.(cur);
+        if (st && (st.display === "none" || st.visibility === "hidden" || parseFloat(st.opacity) === 0)) {
+          ok = false;
+          break;
+        }
+        cur = cur.parentElement;
+      }
+      if (ok && typeof el.getClientRects === "function" && el.getClientRects().length === 0) {
+        ok = false;
+      }
+      for (const node of chain) {
+        visCache.set(node, ok);
+      }
+      return ok;
+    };
+
     const walker = doc.createTreeWalker(doc.body || doc.documentElement, 4, {
       acceptNode(node) {
-        const tag = node.parentElement?.tagName?.toLowerCase();
-        if (!tag || tag === "script" || tag === "style" || tag === "noscript" || tag === "textarea" || tag === "input") {
+        const pe = node.parentElement;
+        if (!pe || !isVisibleEl(pe)) {
           return 2;
         }
         return 1;
@@ -342,7 +416,7 @@ export class OneAgentChild extends JSWindowActorChild {
     }
     if (!this._styledWins.has(win)) {
       this._styledWins.add(win);
-      const css = `::highlight(oneagent-source){background-color:rgba(250,204,21,0.45)!important;color:inherit!important;border-radius:2px;} mark[data-oneagent-highlight]{background-color:rgba(250,204,21,0.45)!important;color:inherit!important;border-radius:2px;padding:0 1px;}`;
+      const css = `::target-text,::highlight(oneagent-source){background-color:rgba(250,204,21,0.45)!important;color:inherit!important;border-radius:2px;} mark[data-oneagent-highlight]{background-color:rgba(250,204,21,0.45)!important;color:inherit!important;border-radius:2px;padding:0 1px;}`;
       let loaded = false;
       try {
         const utils = win.windowUtils;
@@ -363,49 +437,114 @@ export class OneAgentChild extends JSWindowActorChild {
         } catch (e) {}
       }
     }
-    const { norm, map } = this._buildTextIndex(doc);
+    const { norm, map } = this._buildTextIndex(doc, win);
+    // Build alphanumeric-only index as fallback when span boundaries or spacing differ
+    let alnum = "";
+    const alnumMap = [];
+    for (let i = 0; i < norm.length; i++) {
+      if (/[\p{L}\p{N}]/u.test(norm[i])) {
+        alnum += norm[i];
+        alnumMap.push(map[i]);
+      }
+    }
+    const makeVisibleRange = (haystack, needle, activeMap) => {
+      if (!needle || needle.length < 3) {
+        return null;
+      }
+      let from = 0;
+      while (from <= haystack.length - needle.length) {
+        const idx = haystack.indexOf(needle, from);
+        if (idx === -1 || idx + needle.length > activeMap.length) {
+          return null;
+        }
+        const startEntry = activeMap[idx];
+        const endEntry = activeMap[idx + needle.length - 1];
+        if (startEntry && endEntry) {
+          try {
+            const range = doc.createRange();
+            range.setStart(startEntry.node, startEntry.offset);
+            const endMax = endEntry.node.nodeValue ? endEntry.node.nodeValue.length : 0;
+            range.setEnd(endEntry.node, Math.min(endMax, endEntry.offset + 1));
+            const rects = typeof range.getClientRects === "function" ? range.getClientRects() : null;
+            if (!rects || rects.length > 0) {
+              return range;
+            }
+          } catch (e) {}
+        }
+        from = idx + 1;
+      }
+      return null;
+    };
+
     const ranges = [];
     for (const rawQ of cleanQuotes) {
       const qLower = rawQ.toLowerCase();
-      let idx = norm.indexOf(qLower);
-      let matchLen = qLower.length;
-      if (idx === -1) {
+      let range = makeVisibleRange(norm, qLower, map);
+      if (!range) {
         const trimmed = qLower.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
         if (trimmed.length >= 3) {
-          idx = norm.indexOf(trimmed);
-          matchLen = trimmed.length;
+          range = makeVisibleRange(norm, trimmed, map);
         }
       }
-      if (idx === -1) {
+      if (!range) {
+        const qAlnum = qLower.replace(/[^\p{L}\p{N}]+/gu, "");
+        if (qAlnum.length >= 4) {
+          range = makeVisibleRange(alnum, qAlnum, alnumMap);
+        }
+      }
+      if (!range) {
         const words = qLower.split(" ").filter(Boolean);
-        if (words.length >= 4) {
-          const head = words.slice(0, Math.min(6, words.length)).join(" ");
-          idx = norm.indexOf(head);
-          matchLen = head.length;
+        for (const len of [6, 4, 3]) {
+          if (words.length < len) {
+            continue;
+          }
+          const head = words.slice(0, len).join(" ");
+          range = makeVisibleRange(norm, head, map);
+          if (range) {
+            break;
+          }
+          const headAlnum = head.replace(/[^\p{L}\p{N}]+/gu, "");
+          if (headAlnum.length >= 6) {
+            range = makeVisibleRange(alnum, headAlnum, alnumMap);
+            if (range) {
+              break;
+            }
+          }
         }
       }
-      if (idx === -1 || idx + matchLen > map.length) {
-        continue;
-      }
-      const startEntry = map[idx];
-      const endEntry = map[idx + matchLen - 1];
-      if (!startEntry || !endEntry) {
-        continue;
-      }
-      try {
-        const range = doc.createRange();
-        range.setStart(startEntry.node, startEntry.offset);
-        const endMax = endEntry.node.nodeValue ? endEntry.node.nodeValue.length : 0;
-        range.setEnd(endEntry.node, Math.min(endMax, endEntry.offset + 1));
+      if (range) {
         ranges.push(range);
-      } catch (e) {}
+      }
     }
     if (!ranges.length) {
       return 0;
     }
+    let paintedNative = false;
+    try {
+      const { selCtrl, targetSel } = this._getTargetSelection(win);
+      if (targetSel) {
+        for (const r of ranges) {
+          targetSel.addRange(r);
+        }
+        this._highlightRanges.set(win, ranges);
+        selCtrl?.repaintSelection?.(Ci.nsISelectionController.SELECTION_TARGET_TEXT);
+        if (shouldScroll) {
+          selCtrl?.scrollSelectionIntoView?.(
+            Ci.nsISelectionController.SELECTION_TARGET_TEXT,
+            Ci.nsISelectionController.SELECTION_ANCHOR_REGION,
+            Ci.nsISelectionController.SCROLL_VERTICAL_CENTER
+          );
+        }
+        paintedNative = true;
+      }
+    } catch (e) {}
     if (win.CSS?.highlights && typeof win.Highlight === "function") {
-      win.CSS.highlights.set("oneagent-source", new win.Highlight(...ranges));
-    } else {
+      try {
+        win.CSS.highlights.set("oneagent-source", new win.Highlight(...ranges));
+        paintedNative = true;
+      } catch (e) {}
+    }
+    if (!paintedNative) {
       for (const r of ranges) {
         try {
           const mk = doc.createElement("mark");
@@ -424,6 +563,64 @@ export class OneAgentChild extends JSWindowActorChild {
       } catch (e) {}
     }
     return ranges.length;
+  }
+
+  _clearSom(doc) {
+    try {
+      doc.getElementById("oneagent-som-overlay")?.remove();
+    } catch (e) {}
+  }
+
+  _annotateSom(doc, win) {
+    this._clearSom(doc);
+    const items = this._collectElements(doc, win, { scope: "viewport" }).slice(0, 60);
+    const root = doc.documentElement || doc.body;
+    if (!root || !items.length) {
+      return [];
+    }
+    if (!this._somStyledWins?.has(win)) {
+      this._somStyledWins ||= new WeakSet();
+      this._somStyledWins.add(win);
+      try {
+        const css = `#oneagent-som-overlay{position:fixed;inset:0;pointer-events:none;z-index:2147483647;overflow:hidden;font-family:monospace;}.oa-som-box{position:fixed;border:1.5px solid #ef4444;box-sizing:border-box;border-radius:3px;}.oa-som-tag{position:fixed;color:#fff;font-size:10px;font-weight:700;line-height:13px;padding:0 3px;border-radius:2px;white-space:nowrap;}`;
+        win.windowUtils?.loadSheetUsingURIString?.(
+          `data:text/css;charset=utf-8,${encodeURIComponent(css)}`,
+          win.windowUtils.USER_SHEET
+        );
+      } catch (e) {}
+    }
+    const overlay = doc.createElement("div");
+    overlay.id = "oneagent-som-overlay";
+    const colors = ["#ef4444", "#2563eb", "#059669", "#d97706", "#7c3aed"];
+    const marks = [];
+    items.forEach((item, idx) => {
+      const el = this._refToEl.get(item.ref);
+      if (!el) {
+        return;
+      }
+      const r = el.getBoundingClientRect();
+      if (r.width < 4 || r.height < 4) {
+        return;
+      }
+      const col = colors[idx % colors.length];
+      const box = doc.createElement("div");
+      box.className = "oa-som-box";
+      box.style.left = `${Math.round(r.left)}px`;
+      box.style.top = `${Math.round(r.top)}px`;
+      box.style.width = `${Math.round(r.width)}px`;
+      box.style.height = `${Math.round(r.height)}px`;
+      box.style.borderColor = col;
+      const tag = doc.createElement("span");
+      tag.className = "oa-som-tag";
+      tag.style.left = `${Math.max(0, Math.round(r.left))}px`;
+      tag.style.top = `${Math.max(0, Math.round(r.top) - 14)}px`;
+      tag.style.backgroundColor = col;
+      tag.textContent = item.ref.slice(1);
+      overlay.append(box, tag);
+      marks.push({ ref: item.ref, tag: item.tag, label: item.label, ...(item.value ? { value: item.value } : {}) });
+    });
+    root.appendChild(overlay);
+    return marks;
   }
 
   _waitForSettled(doc, win, maxWaitMs = 1500, quietMs = 80) {
@@ -497,6 +694,13 @@ export class OneAgentChild extends JSWindowActorChild {
       }
       if (cmd === "clearHighlights") {
         this._clearHighlights(doc, win);
+        return { ok: true };
+      }
+      if (cmd === "annotateSom") {
+        return { ok: true, result: { marks: this._annotateSom(doc, win) } };
+      }
+      if (cmd === "clearSom") {
+        this._clearSom(doc);
         return { ok: true };
       }
       if (cmd === "waitForSettled") {

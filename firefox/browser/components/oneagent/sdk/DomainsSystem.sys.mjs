@@ -92,6 +92,15 @@ class CronStore {
 const SERP_CACHE = new Map();
 const STOP_NAV = /^(next|prev|previous|more|images|videos|news|maps|shopping|sign in|login|privacy|terms|settings|help|about|cached|feedback)$/i;
 
+function isAdTracker(u) {
+  return (
+    /^\/y\.js$/i.test(u.pathname) ||
+    u.searchParams.has("ad_domain") ||
+    u.searchParams.has("ad_provider") ||
+    /\/aclick\b/i.test(u.pathname)
+  );
+}
+
 function unwrapRedirect(rawHref, baseUrl) {
   let abs;
   try {
@@ -99,21 +108,28 @@ function unwrapRedirect(rawHref, baseUrl) {
   } catch (e) {
     return null;
   }
-  if (abs.protocol !== "http:" && abs.protocol !== "https:") {
+  if ((abs.protocol !== "http:" && abs.protocol !== "https:") || isAdTracker(abs)) {
     return null;
   }
   const baseHost = new URL(baseUrl).hostname.replace(/^www\./, "");
   const hrefHost = abs.hostname.replace(/^www\./, "");
-  if (hrefHost === baseHost || hrefHost.endsWith("." + baseHost)) {
+  const sameFamily =
+    hrefHost === baseHost ||
+    hrefHost.endsWith("." + baseHost) ||
+    baseHost.endsWith("." + hrefHost);
+  if (sameFamily || /^\/(?:l|url|r|redirect)\b/i.test(abs.pathname)) {
     for (const k of ["uddg", "u", "url", "q", "dest", "target", "r"]) {
       const v = abs.searchParams.get(k);
       if (v && /^https?:\/\//i.test(v)) {
         try {
-          return new URL(v);
+          const inner = new URL(v);
+          return isAdTracker(inner) ? null : inner;
         } catch (e) {}
       }
     }
-    return null;
+    if (sameFamily) {
+      return null;
+    }
   }
   return abs;
 }
@@ -217,7 +233,25 @@ export function extractSerpHeuristic(doc, baseUrl, query, maxResults = 6) {
   }
 
   candidates.sort((a, b) => (b.score - a.score) || (a.order - b.order));
-  return candidates.slice(0, maxResults).map(({ title, url, snippet }) => ({ title, url, snippet }));
+  // Diversify by root domain first so search explores multiple distinct websites
+  const diversified = [];
+  const overflow = [];
+  const seenDomains = new Set();
+  for (const c of candidates) {
+    let dom = "";
+    try {
+      dom = new URL(c.url).hostname.replace(/^www\./, "").split(".").slice(-2).join(".");
+    } catch (e) {}
+    if (dom && !seenDomains.has(dom)) {
+      seenDomains.add(dom);
+      diversified.push(c);
+    } else {
+      overflow.push(c);
+    }
+  }
+  return [...diversified, ...overflow]
+    .slice(0, maxResults)
+    .map(({ title, url, snippet }) => ({ title, url, snippet }));
 }
 
 export class DomainsSystem {
@@ -501,8 +535,10 @@ export class DomainsSystem {
           }
           for (const p of pages) {
             const list = (state.chat.sources ||= []);
-            list.push({ url: p.url, title: p.title, text: p.text });
-            if (list.length > 8) {
+            if (!list.some(s => s.url === p.url)) {
+              list.push({ url: p.url, title: p.title, text: p.text });
+            }
+            if (list.length > 24) {
               list.shift();
             }
           }
@@ -525,14 +561,38 @@ export class DomainsSystem {
         }
 
         const elapsedMs = Date.now() - t0;
-        const outPages = pages.map(p => ({ url: p.url, title: p.title, text: p.text.slice(0, 3500) }));
+        const focusSnippet = (txt, maxLen) => {
+          if (txt.length <= maxLen) {
+            return txt;
+          }
+          // Only jump ahead when the first 2,200 chars have NO product prices (note \d{1,4} so $1,229.99 matches!)
+          const firstPrice = txt.match(/(?:\$|CAD\s?)\d{1,4}(?:,\d{3})*\.\d{2}/);
+          if (firstPrice && firstPrice.index > 2200) {
+            const pIdx = Math.max(0, firstPrice.index - 450);
+            return `${txt.slice(0, 350)} … ${txt.slice(pIdx, pIdx + maxLen - 355)}`;
+          }
+          return txt.slice(0, maxLen);
+        };
+        const outPages = pages.map(p => ({
+          url: p.url,
+          title: p.title,
+          text: focusSnippet(p.text, 7500),
+        }));
+        const readUrls = new Set(outPages.map(p => p.url));
+        const unread = targets.filter(t => !readUrls.has(t.url)).map(t => t.url);
+        if (unread.length) {
+          state.chat.unreadCandidates = Array.from(
+            new Set([...(state.chat.unreadCandidates || []), ...unread])
+          ).slice(0, 12);
+        }
         ok("browser.search.web", {
           results: targets.length,
           read: pages.length,
           elapsedMs,
           ...(outPages.length
-            ? { preview: outPages.map(p => ({ url: p.url, title: p.title, excerpt: p.text.slice(0, 700) })) }
+            ? { preview: outPages.map(p => ({ url: p.url, title: p.title, excerpt: p.text.slice(0, 5500) })) }
             : { results: targets }),
+          ...(unread.length ? { unreadUrls: unread } : {}),
         });
         return {
           elapsedMs,

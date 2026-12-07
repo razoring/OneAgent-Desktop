@@ -397,7 +397,8 @@
 
       function renderInlineRich(text, chipMap) {
         const frag = document.createDocumentFragment();
-        const tokenRe = /(\[\[chip:([^\]]+)\]\]|\*\*([^*\n]+)\*\*|__([^_\n]+)__|~~([^~\n]+)~~|\+\+([^+\n]+)\+\+|`([^`\n]+)`|\[([^\]]+)\]\(([^()\s]+(?:\([^()\s]*\)[^()\s]*)*)\)|\\\((.+?)\\\)|\$([^$\n]+)\$|\*([^*\n]+)\*)/g;
+        text = String(text || "").replace(/\\\$/g, "$");
+        const tokenRe = /(\[\[chip:([^\]]+)\]\]|\*\*([^*\n]+)\*\*|__([^_\n]+)__|~~([^~\n]+)~~|\+\+([^+\n]+)\+\+|`([^`\n]+)`|\[([^\]]+)\]\(([^()\s]+(?:\([^()\s]*\)[^()\s]*)*)\)|\\\((.+?)\\\)|\$(?!\s|\d)([^$\n]*?\S)\$(?!\d)|\*([^*\n]+)\*)/g;
         let last = 0;
         for (const m of text.matchAll(tokenRe)) {
           if (m.index > last) {

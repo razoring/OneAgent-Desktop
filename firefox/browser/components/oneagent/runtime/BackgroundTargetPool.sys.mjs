@@ -40,11 +40,25 @@ export class BackgroundTargetPool {
 
   static _cleanHtmlText(html, url) {
     const doc = new DOMParser().parseFromString(html, "text/html");
-    for (const el of doc.querySelectorAll("script, style, noscript, svg, template")) {
+    for (const el of doc.querySelectorAll("script, style, noscript, svg, template, nav, header, footer, aside, [role='navigation'], [role='banner']")) {
       el.remove();
     }
     const root = doc.querySelector("main, article, [role='main']") || doc.body || doc.documentElement;
-    const text = (root?.textContent || "").replace(/\s+/g, " ").trim();
+    const parts = [];
+    if (root) {
+      const walker = doc.createTreeWalker(root, 4);
+      let n;
+      while ((n = walker.nextNode())) {
+        const s = n.nodeValue?.trim();
+        if (s) {
+          parts.push(s);
+        }
+      }
+    }
+    const text = parts.join(" ").replace(/\s+/g, " ").trim();
+    if ((text.match(/\{\{[^}]+\}\}/g) || []).length >= 3) {
+      return { title: (doc.title || url).trim(), text: "" };
+    }
     return { title: (doc.title || url).trim(), text };
   }
 
