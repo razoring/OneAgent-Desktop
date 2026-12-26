@@ -5,6 +5,7 @@
 import { setTimeout, clearTimeout, setInterval, clearInterval } from "resource://gre/modules/Timer.sys.mjs";
 import { PermissionGate } from "moz-src:///browser/components/oneagent/sdk/BrowserSDK.sys.mjs";
 import { BackgroundTargetPool } from "moz-src:///browser/components/oneagent/runtime/BackgroundTargetPool.sys.mjs";
+import { PageIndex } from "moz-src:///browser/components/oneagent/runtime/PageIndex.sys.mjs";
 import { LLMTransport } from "moz-src:///browser/components/oneagent/core/LLMTransport.sys.mjs";
 
 const lazy = {};
@@ -101,6 +102,37 @@ function isAdTracker(u) {
   );
 }
 
+function tryDecodeBase64Url(val) {
+  if (!val || val.length < 10) {
+    return null;
+  }
+  const candidates = [val, val.replace(/^a1/, "")];
+  for (const c of candidates) {
+    try {
+      const norm = c.replace(/-/g, "+").replace(/_/g, "/");
+      const pad = norm.length % 4 ? norm + "=".repeat(4 - (norm.length % 4)) : norm;
+      const decoded = atob(pad);
+      if (/^https?:\/\//i.test(decoded)) {
+        return new URL(decoded);
+      }
+    } catch (e) {}
+  }
+  return null;
+}
+
+function detectSearchBlock(html, url) {
+  const sample = String(html || "").slice(0, 12000).toLowerCase();
+  const u = String(url || "").toLowerCase();
+  if (
+    /\/sorry\/index|recaptcha|hcaptcha|cf-challenge|turnstile|verify you are human|unusual traffic from your computer|detected unusual traffic|anomaly\.js/i.test(
+      `${u} ${sample}`
+    )
+  ) {
+    return "Search engine presented a CAPTCHA or anti-bot verification check";
+  }
+  return "";
+}
+
 function unwrapRedirect(rawHref, baseUrl) {
   let abs;
   try {
@@ -111,20 +143,35 @@ function unwrapRedirect(rawHref, baseUrl) {
   if ((abs.protocol !== "http:" && abs.protocol !== "https:") || isAdTracker(abs)) {
     return null;
   }
+  // Path-embedded redirect (e.g. Yahoo /RU=https%3A%2F%2F.../RK=2)
+  const ruMatch = abs.pathname.match(/\/RU=([^/]+)/i);
+  if (ruMatch) {
+    try {
+      const inner = new URL(decodeURIComponent(ruMatch[1]));
+      return isAdTracker(inner) ? null : inner;
+    } catch (e) {}
+  }
   const baseHost = new URL(baseUrl).hostname.replace(/^www\./, "");
   const hrefHost = abs.hostname.replace(/^www\./, "");
   const sameFamily =
     hrefHost === baseHost ||
     hrefHost.endsWith("." + baseHost) ||
     baseHost.endsWith("." + hrefHost);
-  if (sameFamily || /^\/(?:l|url|r|redirect)\b/i.test(abs.pathname)) {
-    for (const k of ["uddg", "u", "url", "q", "dest", "target", "r"]) {
+  if (sameFamily || /^\/(?:l|url|r|ck|redirect)\b/i.test(abs.pathname)) {
+    for (const k of ["uddg", "u", "url", "q", "dest", "target", "r", "ru"]) {
       const v = abs.searchParams.get(k);
-      if (v && /^https?:\/\//i.test(v)) {
+      if (!v) {
+        continue;
+      }
+      if (/^https?:\/\//i.test(v)) {
         try {
           const inner = new URL(v);
           return isAdTracker(inner) ? null : inner;
         } catch (e) {}
+      }
+      const b64 = tryDecodeBase64Url(v);
+      if (b64) {
+        return isAdTracker(b64) ? null : b64;
       }
     }
     if (sameFamily) {
@@ -403,7 +450,179 @@ export class DomainsSystem {
       },
     };
 
+    const getDefaultEngine = () => {
+      try {
+        return Services.search?.defaultEngine || null;
+      } catch (e) {
+        return null;
+      }
+    };
+
+    const fetchDefaultSerp = async (query, maxResults, budgetMs) => {
+      const eng = getDefaultEngine();
+      const engName = eng?.name || "default";
+      let serpUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`;
+      try {
+        const sub = eng?.getSubmission?.(query, null, "search")?.uri?.spec;
+        if (sub && /^https?:\/\//i.test(sub)) {
+          serpUrl = sub;
+        }
+      } catch (e) {}
+
+      const ctl = new AbortController();
+      const tid = setTimeout(() => ctl.abort(), Math.max(400, budgetMs));
+      try {
+        const res = await fetch(serpUrl, {
+          headers: {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:138.0) Gecko/20100101 Firefox/138.0",
+          },
+          signal: ctl.signal,
+        });
+        const html = await res.text();
+        const blockReason = detectSearchBlock(html, res.url || serpUrl);
+        if (blockReason) {
+          return { blocked: true, engine: engName, url: res.url || serpUrl, reason: blockReason, targets: [] };
+        }
+        if (!res.ok) {
+          return { blocked: false, engine: engName, url: serpUrl, targets: [] };
+        }
+        const doc = new DOMParser().parseFromString(html, "text/html");
+        const targets = extractSerpHeuristic(doc, res.url || serpUrl, query, maxResults);
+        return { blocked: false, engine: engName, url: res.url || serpUrl, targets };
+      } catch (e) {
+        return { blocked: false, engine: engName, url: serpUrl, targets: [] };
+      } finally {
+        clearTimeout(tid);
+      }
+    };
+
+    const backgroundSearch = async (queryOrQueries, opts = {}) => {
+      const queries = (Array.isArray(queryOrQueries) ? queryOrQueries : [String(queryOrQueries || "")])
+        .map(q => String(q || "").trim())
+        .filter(Boolean)
+        .slice(0, 3);
+      if (!queries.length) {
+        return { error: "query required" };
+      }
+      const depth = opts.depth === "deep" ? "deep" : "fast";
+      const k = Math.max(1, Math.min(12, Number(opts.k) || 6));
+      const maxResults = Math.max(3, Math.min(8, Number(opts.maxResults) || 5));
+      const totalBudget = Number(opts.budgetMs) || (depth === "deep" ? 5000 : 1900);
+      const t0 = Date.now();
+      step(`Background search (${depth}): "${queries[0].slice(0, 36)}"…`, "search");
+
+      const serpSettled = await Promise.all(
+        queries.map(q => fetchDefaultSerp(q, maxResults, Math.min(1200, Math.round(totalBudget * 0.55))))
+      );
+      const blocked = serpSettled.find(r => r.blocked);
+      if (blocked) {
+        ok("browser.search.background", { blocked: true, engine: blocked.engine });
+        return {
+          blocked: true,
+          engine: blocked.engine,
+          url: blocked.url,
+          reason: blocked.reason,
+          note: "Report this block directly to the user; do not attempt to bypass it.",
+        };
+      }
+
+      const seen = new Set();
+      const targets = [];
+      for (const r of serpSettled) {
+        for (const t of r.targets) {
+          if (!seen.has(t.url)) {
+            seen.add(t.url);
+            targets.push(t);
+          }
+        }
+      }
+
+      // Fetch top pages invisibly and index into PageIndex
+      const remaining = Math.max(250, totalBudget - (Date.now() - t0));
+      const readCount = depth === "deep" ? Math.min(4, targets.length) : Math.min(3, targets.length);
+      let pages = [];
+      if (readCount > 0) {
+        const settled = await Promise.allSettled(
+          targets.slice(0, readCount).map(t =>
+            BackgroundTargetPool.extractUrl(t.url, {
+              timeoutMs: remaining,
+              allowBrowser: depth === "deep",
+            })
+          )
+        );
+        pages = settled
+          .filter(r => r.status === "fulfilled" && r.value?.text)
+          .map(r => r.value);
+      }
+
+      state.chat.pageIndex ||= new PageIndex();
+      const sourcesList = (state.chat.sources ||= []);
+      for (const p of pages) {
+        state.chat.pageIndex.indexPage({ url: p.url, title: p.title, text: p.text });
+        if (!sourcesList.some(s => s.url === p.url)) {
+          sourcesList.push({ url: p.url, title: p.title, text: p.text });
+        }
+        if (sourcesList.length > 24) {
+          sourcesList.shift();
+        }
+      }
+      if (pages.length) {
+        state.chat.readSomething = true;
+      }
+
+      const ragRes = await state.chat.pageIndex.search(queries.join(" "), { k });
+      let extracted = null;
+      if (opts.extract && ragRes.results.length) {
+        const body = ragRes.results.map(r => `[${r.source}] ${r.title}: ${r.text}`).join("\n");
+        const ex = await LLMTransport.stream({
+          role: "fast",
+          think: false,
+          temperature: 0.0,
+          messages: [
+            { role: "system", content: "Extract only the exact requested facts concisely with [sN] tags." },
+            { role: "user", content: `Extract: ${opts.extract}\n\n${body}` },
+          ],
+        });
+        extracted = ex.content;
+      }
+
+      const elapsedMs = Date.now() - t0;
+      ok("browser.search.background", { engine: serpSettled[0]?.engine, results: targets.length, read: pages.length, elapsedMs });
+      return {
+        engine: serpSettled[0]?.engine || "default",
+        elapsedMs,
+        ranking: ragRes.ranking,
+        passages: ragRes.results,
+        links: targets.slice(0, 5).map(t => ({ title: t.title, url: t.url })),
+        ...(extracted ? { extracted } : {}),
+      };
+    };
+
+    const openSearch = async (query, opts = {}) => {
+      const q = String(query || "").trim();
+      if (!q) {
+        return { error: "query required" };
+      }
+      let eng = getDefaultEngine();
+      if (opts.engine) {
+        try {
+          eng = Services.search?.getEngineByName?.(opts.engine) || eng;
+        } catch (e) {}
+      }
+      const url =
+        eng?.getSubmission?.(q, null, "search")?.uri?.spec ||
+        `https://html.duckduckgo.com/html/?q=${encodeURIComponent(q)}`;
+      step(`Opening search results for "${q.slice(0, 36)}"…`, "search");
+      const tab = win.gBrowser.addTrustedTab(url, { inBackground: false });
+      win.gBrowser.selectedTab = tab;
+      state.agentTab = tab;
+      ok("browser.search.open", { engine: eng?.name || "default", url });
+      return { opened: true, engine: eng?.name || "default", url };
+    };
+
     const search = {
+      background: backgroundSearch,
+      open: openSearch,
       web: async (
         query,
         {
