@@ -27,11 +27,16 @@ function isRetryable(err) {
 }
 
 export class LLMTransport {
-  /** Resolve model for a role. "fast" falls back to planner when unset. */
+  /** Resolve model for a role ("planner" | "actor" | "fast"). */
   static resolveModel(role = "planner") {
     const planner = pref.s("plannerModel", "gemma4:e4b") || "gemma4:e4b";
-    const fast = pref.s("fastModel", "").trim();
-    return role === "fast" && fast ? fast : planner;
+    if (role === "fast") {
+      return pref.s("fastModel", "").trim() || planner;
+    }
+    if (role === "actor") {
+      return pref.s("actorModel", "").trim() || planner;
+    }
+    return planner;
   }
 
   static get plannerModel() {
