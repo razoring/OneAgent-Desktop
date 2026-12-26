@@ -1,0 +1,37 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Drag Kanban Fixture</title>
+<style>
+  .board { display: flex; gap: 20px; }
+  .col { width: 220px; min-height: 200px; padding: 12px; border: 2px dashed #666; }
+  .card { padding: 10px; margin: 6px 0; background: #e0f2fe; border: 1px solid #0284c7; cursor: grab; user-select: none; }
+</style></head>
+<body>
+  <h1>Kanban Board</h1>
+  <div class="board">
+    <div id="todo" class="col"><h2>Todo</h2><div id="card-a" class="card" draggable="true">Task Alpha</div></div>
+    <div id="done" class="col"><h2>Done</h2></div>
+  </div>
+  <p id="drag-status">card-a in todo</p>
+  <script>
+    const card = document.getElementById("card-a");
+    const done = document.getElementById("done");
+    const status = document.getElementById("drag-status");
+    card.addEventListener("dragstart", e => e.dataTransfer.setData("text/plain", card.id));
+    done.addEventListener("dragover", e => e.preventDefault());
+    done.addEventListener("drop", e => {
+      e.preventDefault();
+      const id = e.dataTransfer.getData("text/plain") || "card-a";
+      done.appendChild(document.getElementById(id));
+      status.textContent = "card-a in done";
+    });
+    let dragging = false;
+    card.addEventListener("pointerdown", () => { dragging = true; });
+    done.addEventListener("pointerup", () => {
+      if (dragging) {
+        dragging = false;
+        done.appendChild(card);
+        status.textContent = "card-a in done";
+      }
+    });
+  </script>
+</body></html>

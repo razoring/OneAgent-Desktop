@@ -1,0 +1,13 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Store C - JS Rendered CAD</title></head>
+<body>
+  <main><h1>Store C</h1><div id="mount">Loading prices…</div></main>
+  <script>
+    setTimeout(() => {
+      document.getElementById("mount").innerHTML = `
+        <div class="prod"><a href="/c/1"><h3>RTX 5070 12GB Windforce</h3></a><span class="was" style="text-decoration:line-through">$820.00</span> <span class="now">CA$719.50</span></div>
+        <div class="prod"><a href="/c/2"><h3>RTX 5070 12GB Founders</h3></a><span class="now">CA$759.00</span> <small>$63.25 per month</small></div>
+      `;
+    }, 30);
+  </script>
+</body></html>

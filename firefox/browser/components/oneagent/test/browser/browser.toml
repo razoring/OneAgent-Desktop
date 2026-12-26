@@ -1,0 +1,7 @@
+[DEFAULT]
+subsuite = "devtools"
+support-files = [
+  "../fixtures/**",
+]
+
+["browser_oneagent_eval.js"]

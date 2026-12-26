@@ -1,0 +1,16 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Login Frame</title></head>
+<body>
+  <form id="login">
+    <label for="u">Username</label><input id="u" type="text" autocomplete="username">
+    <label for="p">Password</label><input id="p" type="password" autocomplete="current-password">
+    <button type="submit">Sign in</button>
+  </form>
+  <p id="auth-state">Signed out</p>
+  <script>
+    document.getElementById("login").addEventListener("submit", e => {
+      e.preventDefault();
+      document.getElementById("auth-state").textContent = "Signed in as " + document.getElementById("u").value;
+    });
+  </script>
+</body></html>

@@ -1,0 +1,20 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Cookie Banner Fixture</title>
+<style>
+  #banner { position: fixed; inset: 0; background: rgba(0,0,0,0.6); z-index: 9999; display: flex; align-items: center; justify-content: center; }
+  #banner-box { background: #fff; padding: 24px; }
+</style></head>
+<body>
+  <main><h1>Product Page</h1><button id="buy">Add to Cart</button><p id="result">Waiting</p></main>
+  <div id="banner" role="dialog" aria-label="Cookie consent">
+    <div id="banner-box"><p>Accept cookies to continue.</p><button id="accept-cookies">Accept cookies</button></div>
+  </div>
+  <script>
+    document.getElementById("accept-cookies").addEventListener("click", () => {
+      document.getElementById("banner").remove();
+    });
+    document.getElementById("buy").addEventListener("click", () => {
+      document.getElementById("result").textContent = "Added to cart";
+    });
+  </script>
+</body></html>
