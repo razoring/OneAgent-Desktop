@@ -81,6 +81,8 @@ export class LLMTransport {
     signal,
     role = "planner",
     think,
+    thinkBudgetChars,
+    temperature,
     onDelta,
     onStatus,
     stop,
@@ -93,7 +95,7 @@ export class LLMTransport {
         throw new DOMException("Aborted", "AbortError");
       }
       try {
-        return await this._once({ messages, signal, role, think, onDelta, stop });
+        return await this._once({ messages, signal, role, think, thinkBudgetChars, temperature, onDelta, stop });
       } catch (err) {
         lastErr = err;
         if (signal?.aborted || err?.name === "AbortError" && !err.retryable) {
@@ -109,13 +111,17 @@ export class LLMTransport {
     throw lastErr;
   }
 
-  static async _once({ messages, signal, role, think, onDelta, stop }) {
+  static async _once({ messages, signal, role, think, thinkBudgetChars, temperature, onDelta, stop }) {
     const provider = pref.s("provider", "ollama");
     const url = this._url(provider, pref.s("endpoint", "http://127.0.0.1:11434"));
     const model = this.resolveModel(role);
     const useThink =
       think ?? (role === "planner" && pref.b("thinkEnabled", true));
-    const budget = pref.i("thinkBudgetChars", 3500);
+    const budget =
+      typeof thinkBudgetChars === "number"
+        ? thinkBudgetChars
+        : pref.i("thinkBudgetChars", 3500);
+    const temp = typeof temperature === "number" ? temperature : 0.2;
     const maxPredict = pref.i("maxPredict", 2048);
 
     if (provider === "openai") {
@@ -141,7 +147,7 @@ export class LLMTransport {
     }
     const body =
       provider === "openai"
-        ? { model, messages, stream: true, max_tokens: maxPredict, temperature: 0.2, ...(stop ? { stop } : {}) }
+        ? { model, messages, stream: true, max_tokens: maxPredict, temperature: temp, ...(stop ? { stop } : {}) }
         : {
             model,
             messages,
@@ -151,7 +157,7 @@ export class LLMTransport {
             options: {
               num_ctx: pref.i("numCtx", 16384),
               num_predict: maxPredict,
-              temperature: 0.2,
+              temperature: temp,
               ...(stop ? { stop } : {}),
             },
           };
