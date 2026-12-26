@@ -44,7 +44,7 @@ export class OneAgentParent extends JSWindowActorParent {
       return { ok: false, error: "No active WindowGlobal for browser" };
     }
 
-    if (cmd === "observe" && args.includeFrames !== false && frames.length > 1) {
+    if ((cmd === "observe" || cmd === "grep") && args.includeFrames !== false && frames.length > 1) {
       const topActor = frames[0].getActor("OneAgent");
       const topRes = await this._withTimeout(
         topActor.sendQuery("OneAgent:Command", { cmd, args }),
@@ -52,6 +52,30 @@ export class OneAgentParent extends JSWindowActorParent {
         cmd
       ).catch(e => ({ ok: false, error: e.message }));
       if (!topRes?.ok) {
+        return topRes;
+      }
+      if (cmd === "grep") {
+        const allHits = [...(topRes.result.hits || [])];
+        for (let i = 1; i < frames.length && allHits.length < (args.max || 10); i++) {
+          try {
+            const subActor = frames[i].getActor("OneAgent");
+            const subRes = await this._withTimeout(
+              subActor.sendQuery("OneAgent:Command", { cmd: "grep", args }),
+              2000,
+              "subframe-grep"
+            );
+            if (subRes?.ok && subRes.result?.hits?.length) {
+              for (const h of subRes.result.hits) {
+                allHits.push({ ...h, ...(h.ref ? { ref: `@f${i}:${h.ref.slice(1)}` } : {}) });
+                if (allHits.length >= (args.max || 10)) {
+                  break;
+                }
+              }
+            }
+          } catch (e) {}
+        }
+        topRes.result.hits = allHits;
+        topRes.result.count = allHits.length;
         return topRes;
       }
       const allEls = [...(topRes.result.elements || [])];

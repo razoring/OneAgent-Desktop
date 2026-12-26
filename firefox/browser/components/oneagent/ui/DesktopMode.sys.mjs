@@ -6,6 +6,7 @@ const PIP_URI = "chrome://browser/content/oneagent/desktop-pip.xhtml";
 import { LLMTransport } from "moz-src:///browser/components/oneagent/core/LLMTransport.sys.mjs";
 import { Prompt } from "moz-src:///browser/components/oneagent/core/Prompt.sys.mjs";
 import { AgentLoop } from "moz-src:///browser/components/oneagent/runtime/AgentLoop.sys.mjs";
+import { PageIndex } from "moz-src:///browser/components/oneagent/runtime/PageIndex.sys.mjs";
 import {
   checkSyntax,
   normalizeCode,
@@ -1530,11 +1531,58 @@ export class DesktopMode {
         state.chat.readSomething = true;
         reportStep(brief || `Reading "${this._getAgentTab(win)?.label || "active tab"}"…`, "read");
         const res = await this._sendContentCommand(win, "observe");
-        const out = res.ok
-          ? { url: res.result.url, title: res.result.title, text: res.result.text }
-          : { error: res.error };
+        let out;
+        if (res.ok) {
+          const full = res.result.fullText || res.result.text || "";
+          state.chat.pageIndex ||= new PageIndex();
+          const source = state.chat.pageIndex.indexPage({
+            url: res.result.url,
+            title: res.result.title,
+            text: full,
+          });
+          out = {
+            url: res.result.url,
+            title: res.result.title,
+            source,
+            lead: full.slice(0, 1200),
+            totalLen: full.length,
+            ...(full.length > 1200 ? { hint: "use page.grep(term), rag.search(q), or page.text({offset,len}) for more" } : {}),
+          };
+        } else {
+          out = { error: res.error };
+        }
         logs.push({ action: "page.read", ok: Boolean(res.ok), url: out.url, title: out.title });
         return out;
+      },
+      snapshot: async (opts = {}) => {
+        const res = await this._sendContentCommand(win, "snapshot", opts);
+        logs.push({ action: "page.snapshot", ok: Boolean(res.ok) });
+        return res.ok ? res.result : { error: res.error };
+      },
+      grep: async (pattern, opts = {}) => {
+        const res = await this._sendContentCommand(win, "grep", { pattern, ...opts });
+        logs.push({ action: `page.grep(${JSON.stringify(pattern)})`, ok: Boolean(res.ok), count: res.result?.count || 0 });
+        return res.ok ? res.result : { error: res.error };
+      },
+      outline: async (target, opts = {}) => {
+        const res = await this._sendContentCommand(win, "outline", { target, ...opts });
+        logs.push({ action: "page.outline", ok: Boolean(res.ok) });
+        return res.ok ? res.result : { error: res.error, suggestions: res.suggestions };
+      },
+      query: async (selector, opts = {}) => {
+        const res = await this._sendContentCommand(win, "query", { selector, ...opts });
+        logs.push({ action: "page.query", ok: Boolean(res.ok), count: res.result?.count || 0 });
+        return res.ok ? res.result : { error: res.error };
+      },
+      products: async (opts = {}) => {
+        const res = await this._sendContentCommand(win, "products", opts);
+        logs.push({ action: "page.products", ok: Boolean(res.ok), count: res.result?.count || 0 });
+        return res.ok ? res.result : { error: res.error };
+      },
+      text: async (opts = {}) => {
+        const res = await this._sendContentCommand(win, "text", opts);
+        logs.push({ action: "page.text", ok: Boolean(res.ok) });
+        return res.ok ? res.result : { error: res.error };
       },
       screenshot: async (opts = {}) => {
         reportStep("Taking SoM screenshot…", "screenshot");
@@ -2147,6 +2195,17 @@ export class DesktopMode {
       sandbox.compare = this._exposeToSandbox(compareRows, sandbox);
       sandbox.extract = this._exposeToSandbox({ prices: extractPrices }, sandbox);
       sandbox.util = this._exposeToSandbox({ matchModel }, sandbox);
+      state.chat.pageIndex ||= new PageIndex();
+      sandbox.rag = this._exposeToSandbox(
+        {
+          search: (query, opts = {}) =>
+            state.chat.pageIndex.search(query, {
+              ...opts,
+              activeUrl: this._getAgentBrowser(win)?.currentURI?.spec || "",
+            }),
+        },
+        sandbox
+      );
       const chat = state.chat;
       chat.plan ||= [];
       chat.$state ||= {};

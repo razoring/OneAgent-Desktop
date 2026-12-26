@@ -36,9 +36,15 @@ export class OneAgentChild extends JSWindowActorChild {
     super();
     this._elToRef = new WeakMap();
     this._refToEl = new Map();
+    this._refFingerprints = new Map();
     this._styledWins = new WeakSet();
     this._highlightRanges = new WeakMap();
     this._nextId = 0;
+  }
+
+  _landmarkFor(el) {
+    const lm = el?.closest?.("header, nav, main, aside, footer, form, dialog, [role='dialog'], [role='main'], [role='navigation'], [role='form'], section");
+    return lm ? `${lm.tagName.toLowerCase()}${lm.getAttribute("aria-label") ? `[${lm.getAttribute("aria-label").slice(0, 24)}]` : ""}` : "";
   }
 
   _getRef(el) {
@@ -48,7 +54,71 @@ export class OneAgentChild extends JSWindowActorChild {
       this._elToRef.set(el, ref);
     }
     this._refToEl.set(ref, el);
+    this._refFingerprints.set(ref, {
+      tag: (el.tagName || "").toLowerCase(),
+      role: (el.getAttribute?.("role") || "").toLowerCase(),
+      label: this._label(el).toLowerCase(),
+      landmark: this._landmarkFor(el),
+    });
     return ref;
+  }
+
+  _healRef(doc, win, ref) {
+    const fp = this._refFingerprints.get(ref);
+    if (!fp || !fp.label) {
+      return null;
+    }
+    const pool = this._queryAllDeep(doc, fp.tag || INTERACTIVE_SELECTOR);
+    let best = null;
+    let bestScore = 0;
+    for (const el of pool) {
+      if (!el.isConnected) {
+        continue;
+      }
+      const lbl = this._label(el).toLowerCase();
+      let score = 0;
+      if (lbl === fp.label) {
+        score += 5;
+      } else if (lbl && lbl.includes(fp.label)) {
+        score += 2;
+      }
+      if (fp.role && (el.getAttribute?.("role") || "").toLowerCase() === fp.role) {
+        score += 2;
+      }
+      if (fp.landmark && this._landmarkFor(el) === fp.landmark) {
+        score += 1;
+      }
+      if (score > bestScore && score >= 5) {
+        bestScore = score;
+        best = el;
+      }
+    }
+    if (best) {
+      this._refToEl.set(ref, best);
+      this._elToRef.set(best, ref);
+    }
+    return best;
+  }
+
+  _suggestTargets(doc, win, query) {
+    const q = String(query || "").toLowerCase();
+    const tokens = q.split(/\s+/).filter(Boolean);
+    const els = this._collectElements(doc, win, { scope: "full" });
+    return els
+      .map(item => {
+        const hay = `${item.label} ${item.tag} ${item.href || ""}`.toLowerCase();
+        let s = 0;
+        for (const t of tokens) {
+          if (hay.includes(t)) {
+            s += 2;
+          }
+        }
+        return { item, s };
+      })
+      .filter(x => x.s > 0)
+      .sort((a, b) => b.s - a.s)
+      .slice(0, 3)
+      .map(x => `${x.item.ref} "${x.item.label}" (${x.item.tag})`);
   }
 
   _pruneRefs() {
@@ -219,6 +289,10 @@ export class OneAgentChild extends JSWindowActorChild {
       const el = this._refToEl.get(str);
       if (el && el.isConnected) {
         return el;
+      }
+      const healed = this._healRef(doc, win, str);
+      if (healed) {
+        return healed;
       }
     }
     if (str.startsWith("@e")) {
@@ -663,6 +737,260 @@ export class OneAgentChild extends JSWindowActorChild {
       return { ok: false, error: "No content document" };
     }
     try {
+      if (cmd === "snapshot") {
+        const scopeRoot = args.scope && args.scope !== "viewport" && args.scope !== "full"
+          ? this._resolveTarget(doc, win, args.scope, false) || doc.body
+          : doc.body || doc.documentElement;
+        const maxChars = Number(args.max) || 1500;
+        const lines = [];
+        let len = 0;
+        const emit = (depth, line) => {
+          if (len >= maxChars) {
+            return false;
+          }
+          const s = `${"  ".repeat(Math.min(depth, 4))}${line}`;
+          lines.push(s);
+          len += s.length + 1;
+          return true;
+        };
+        const walk = (el, depth) => {
+          if (!el || el.nodeType !== 1 || len >= maxChars) {
+            return;
+          }
+          const tag = el.tagName.toLowerCase();
+          if (["script", "style", "noscript", "svg", "template"].includes(tag) || el.hidden) {
+            return;
+          }
+          const st = win.getComputedStyle(el);
+          if (st.display === "none" || st.visibility === "hidden") {
+            return;
+          }
+          const isHeading = /^h[1-6]$/.test(tag);
+          const isLandmark = ["header", "nav", "main", "aside", "footer", "form", "section", "dialog"].includes(tag) || el.getAttribute?.("role") === "dialog";
+          const isInteractive = el.matches?.(INTERACTIVE_SELECTOR);
+          if (isHeading || isInteractive || isLandmark) {
+            const label = isHeading || isInteractive ? this._label(el).slice(0, 60) : (el.getAttribute?.("aria-label") || "");
+            const ref = isInteractive ? ` ${this._getRef(el)}` : "";
+            const line = `${tag}${label ? ` "${label}"` : ""}${ref}`;
+            if (!emit(depth, line)) {
+              return;
+            }
+            depth += 1;
+          }
+          let prevSig = "";
+          let repeat = 0;
+          for (const ch of el.children) {
+            const sig = `${ch.tagName}:${ch.className || ""}`;
+            if (sig === prevSig && ch.tagName === "LI") {
+              repeat++;
+              if (repeat > 3) {
+                continue;
+              }
+            } else {
+              if (repeat > 3) {
+                emit(depth, `... (+${repeat - 3} more ${prevSig.split(":")[0].toLowerCase()})`);
+              }
+              prevSig = sig;
+              repeat = 1;
+            }
+            walk(ch, depth);
+          }
+          if (repeat > 3) {
+            emit(depth, `... (+${repeat - 3} more ${prevSig.split(":")[0].toLowerCase()})`);
+          }
+        };
+        if (scopeRoot) {
+          walk(scopeRoot, 0);
+        }
+        return { ok: true, result: { url: doc.location?.href || "", title: doc.title || "", snapshot: lines.join("\n") } };
+      }
+      if (cmd === "grep") {
+        const pattern = String(args.pattern || "");
+        if (!pattern) {
+          return { ok: false, error: "pattern required" };
+        }
+        const ctxLen = Number(args.ctx) || 120;
+        const maxHits = Number(args.max) || 10;
+        let re;
+        try {
+          re = args.regex ? new RegExp(pattern, "gi") : new RegExp(pattern.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi");
+        } catch (e) {
+          return { ok: false, error: `Invalid regex: ${e.message}` };
+        }
+        const hits = [];
+        const visitRoot = root => {
+          const walker = doc.createTreeWalker(root, 4);
+          let n;
+          while ((n = walker.nextNode()) && hits.length < maxHits) {
+            const pe = n.parentElement;
+            if (!pe || ["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE"].includes(pe.tagName)) {
+              continue;
+            }
+            const val = n.nodeValue || "";
+            re.lastIndex = 0;
+            const m = re.exec(val);
+            if (!m) {
+              continue;
+            }
+            const start = Math.max(0, m.index - ctxLen);
+            const end = Math.min(val.length, m.index + m[0].length + ctxLen);
+            const r = pe.getBoundingClientRect?.();
+            const offscreen = r ? (r.bottom < 0 || r.top > win.innerHeight) : false;
+            const headingEl = pe.closest("section, article, main, div")?.querySelector?.("h1, h2, h3, h4");
+            const interactiveEl = pe.closest(INTERACTIVE_SELECTOR) || pe.querySelector?.(INTERACTIVE_SELECTOR);
+            hits.push({
+              text: val.slice(start, end).replace(/\s+/g, " ").trim(),
+              ...(headingEl ? { heading: headingEl.textContent?.trim()?.slice(0, 60) } : {}),
+              ...(interactiveEl ? { ref: this._getRef(interactiveEl) } : {}),
+              offscreen,
+            });
+          }
+          for (const el of root.querySelectorAll?.("*") || []) {
+            if (el.shadowRoot && hits.length < maxHits) {
+              visitRoot(el.shadowRoot);
+            }
+          }
+        };
+        visitRoot(doc.body || doc.documentElement);
+        return { ok: true, result: { url: doc.location?.href || "", count: hits.length, hits } };
+      }
+      if (cmd === "outline") {
+        const el = this._resolveTarget(doc, win, args.target, false);
+        if (!el) {
+          return { ok: false, error: `Element not found: ${args.target}`, suggestions: this._suggestTargets(doc, win, args.target) };
+        }
+        const maxDepth = Number(args.depth) || 3;
+        const ser = (node, d) => {
+          if (d > maxDepth || !node || node.nodeType !== 1) {
+            return null;
+          }
+          const out = { tag: node.tagName.toLowerCase() };
+          if (node.id) {
+            out.id = node.id;
+          }
+          if (node.getAttribute?.("role")) {
+            out.role = node.getAttribute("role");
+          }
+          if (node.matches?.(INTERACTIVE_SELECTOR)) {
+            out.ref = this._getRef(node);
+          }
+          const directTxt = Array.from(node.childNodes)
+            .filter(c => c.nodeType === 3)
+            .map(c => c.nodeValue.trim())
+            .filter(Boolean)
+            .join(" ")
+            .slice(0, 60);
+          if (directTxt) {
+            out.text = directTxt;
+          }
+          if (d < maxDepth && node.children.length) {
+            out.children = Array.from(node.children).slice(0, 12).map(c => ser(c, d + 1)).filter(Boolean);
+          }
+          return out;
+        };
+        return { ok: true, result: ser(el, 0) };
+      }
+      if (cmd === "query") {
+        const sel = String(args.selector || "");
+        const max = Number(args.max) || 50;
+        const fields = Array.isArray(args.fields) ? args.fields : ["text", "href"];
+        const nodes = this._queryAllDeep(doc, sel).slice(0, max);
+        const rows = nodes.map(el => {
+          const row = { ref: this._getRef(el) };
+          for (const f of fields) {
+            if (f === "text") {
+              row.text = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim().slice(0, 200);
+            } else if (f === "href") {
+              row.href = el.href || el.querySelector?.("a[href]")?.href || undefined;
+            } else if (f === "price") {
+              const txt = (el.innerText || el.textContent || "").replace(/\s+/g, " ");
+              const m = txt.match(/(?:CA\$|C\$|US\$|€|£|\$)\s*\d{1,3}(?:,\d{3})*(?:\.\d{2})?/);
+              if (m) {
+                row.price = m[0];
+              }
+            } else {
+              row[f] = el.getAttribute?.(f) ?? undefined;
+            }
+          }
+          return row;
+        });
+        return { ok: true, result: { count: rows.length, rows } };
+      }
+      if (cmd === "text") {
+        const full = (doc.body?.innerText || doc.documentElement?.textContent || "").replace(/\s+/g, " ").trim();
+        const offset = Math.max(0, Number(args.offset) || 0);
+        const len = Math.min(8000, Number(args.len) || 3000);
+        return {
+          ok: true,
+          result: {
+            url: doc.location?.href || "",
+            totalLen: full.length,
+            offset,
+            text: full.slice(offset, offset + len),
+          },
+        };
+      }
+      if (cmd === "products") {
+        const max = Number(args.max) || 30;
+        const priceRe = /(?:(CA\$|C\$|US\$|USD|CAD|EUR|GBP|€|£|\$)\s*(\d{1,3}(?:[,\s]\d{3})*(?:\.\d{2})|\d{1,5}(?:\.\d{2})?)|(\d{1,3}(?:[,\s]\d{3})*(?:\.\d{2}))\s*(USD|CAD|EUR|GBP))/i;
+        const cards = this._queryAllDeep(doc, "article, li, [class*='card'], [class*='product'], [class*='prod'], [class*='item'], [class*='row']");
+        const seen = new Set();
+        const rows = [];
+        for (const el of cards) {
+          if (rows.length >= max) {
+            break;
+          }
+          const fullTxt = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
+          if (fullTxt.length < 10 || fullTxt.length > 600) {
+            continue;
+          }
+          const heading = el.querySelector("h1, h2, h3, h4, [class*='title']");
+          const link = el.querySelector("a[href]");
+          const title = (heading?.textContent || link?.textContent || "").replace(/\s+/g, " ").trim();
+          if (!title || seen.has(title.toLowerCase())) {
+            continue;
+          }
+          // Extract visible non-strikethrough price
+          let priceInfo = null;
+          for (const node of el.querySelectorAll("span, strong, b, div, p, em")) {
+            if (node.closest("del, s, strike")) {
+              continue;
+            }
+            const st = win.getComputedStyle(node);
+            if (st.textDecorationLine?.includes("line-through")) {
+              continue;
+            }
+            const nt = (node.textContent || "").trim();
+            if (nt.length > 40 || /per\s+month|\/mo\b/i.test(nt)) {
+              continue;
+            }
+            const m = nt.match(priceRe);
+            if (m) {
+              const raw = m[0].trim();
+              const num = Number((m[2] || m[3] || "").replace(/[,\s]/g, ""));
+              const sym = (m[1] || m[4] || "").toUpperCase();
+              const cur = /CA\$|C\$|CAD/.test(sym) ? "CAD" : /US\$|USD/.test(sym) ? "USD" : /€|EUR/.test(sym) ? "EUR" : /£|GBP/.test(sym) ? "GBP" : /\busd\b/i.test(fullTxt) ? "USD" : /\bcad\b/i.test(fullTxt) ? "CAD" : "$";
+              if (Number.isFinite(num) && num > 0) {
+                priceInfo = { price: num, currency: cur, rawPrice: raw };
+                break;
+              }
+            }
+          }
+          if (!priceInfo) {
+            continue;
+          }
+          seen.add(title.toLowerCase());
+          const inStock = !/out\s*of\s*stock|sold\s*out|unavailable/i.test(fullTxt);
+          rows.push({
+            title: title.slice(0, 120),
+            ...priceInfo,
+            inStock,
+            url: link?.href || doc.location?.href || "",
+            ref: this._getRef(link || el),
+          });
+        }
+        return { ok: true, result: { url: doc.location?.href || "", count: rows.length, rows } };
+      }
       if (cmd === "observe") {
         const elements = this._collectElements(doc, win, args);
         const bodyText = (doc.body?.innerText || doc.documentElement?.textContent || "")
@@ -709,7 +1037,7 @@ export class OneAgentChild extends JSWindowActorChild {
       if (cmd === "click") {
         const el = this._resolveTarget(doc, win, args.target, false);
         if (!el) {
-          return { ok: false, error: `Element not found: ${args.target}` };
+          return { ok: false, error: `Element not found: ${args.target}`, suggestions: this._suggestTargets(doc, win, args.target) };
         }
         const m = this._metrics(el, win);
         el.focus?.();
@@ -736,7 +1064,7 @@ export class OneAgentChild extends JSWindowActorChild {
       if (cmd === "hover") {
         const el = this._resolveTarget(doc, win, args.target, false);
         if (!el) {
-          return { ok: false, error: `Element not found: ${args.target}` };
+          return { ok: false, error: `Element not found: ${args.target}`, suggestions: this._suggestTargets(doc, win, args.target) };
         }
         const m = this._metrics(el, win);
         m.cursor = "pointer";
@@ -839,7 +1167,7 @@ export class OneAgentChild extends JSWindowActorChild {
       if (cmd === "check") {
         const el = this._resolveTarget(doc, win, args.target, false);
         if (!el) {
-          return { ok: false, error: `Element not found: ${args.target}` };
+          return { ok: false, error: `Element not found: ${args.target}`, suggestions: this._suggestTargets(doc, win, args.target) };
         }
         const m = this._metrics(el, win);
         const cur = Boolean(el.checked ?? el.pressed ?? (el.getAttribute?.("aria-checked") === "true"));
