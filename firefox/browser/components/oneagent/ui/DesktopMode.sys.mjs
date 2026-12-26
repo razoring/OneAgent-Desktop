@@ -2201,6 +2201,7 @@ export class DesktopMode {
       sandbox.browser = this._exposeToSandbox(browserAPI, sandbox);
       sandbox.page = this._exposeToSandbox(pageAPI, sandbox);
       sandbox.sdk = this._exposeToSandbox(extra.sdk, sandbox);
+      sandbox.chrome = this._exposeToSandbox(extra.namespaces.chrome, sandbox);
       sandbox.fs = this._exposeToSandbox(sys.fs, sandbox);
       sandbox.shell = this._exposeToSandbox(sys.shell, sandbox);
       sandbox.memory = this._exposeToSandbox(sys.memory, sandbox);
@@ -2987,6 +2988,8 @@ export class DesktopMode {
     state.chat.planNudges = 0;
     state.chat.sigs = [];
     state.chat.readSomething = false;
+    state.chat.taskApproved = false;
+    state.chat.secretHandles?.clear();
     state.chat.sources = [];
     state.chat.unreadCandidates = [];
     state.chat.storeNudged = false;

@@ -19,6 +19,7 @@ MOZ_SRC_FILES += [
     "runtime/Sandbox.sys.mjs",
     "runtime/TraceLogger.sys.mjs",
     "sdk/BrowserSDK.sys.mjs",
+    "sdk/DevtoolsSDK.sys.mjs",
     "sdk/DomainsSystem.sys.mjs",
     "ui/DesktopMode.sys.mjs",
 ]

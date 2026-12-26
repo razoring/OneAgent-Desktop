@@ -2,6 +2,10 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
+import { HELP_DOCS } from "moz-src:///browser/components/oneagent/core/Prompt.sys.mjs";
+import { TraceLogger } from "moz-src:///browser/components/oneagent/runtime/TraceLogger.sys.mjs";
+import { DevtoolsSDK } from "moz-src:///browser/components/oneagent/sdk/DevtoolsSDK.sys.mjs";
+
 const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
   PlacesUtils: "resource://gre/modules/PlacesUtils.sys.mjs",
@@ -32,48 +36,46 @@ export class PermissionGate {
     return PROTECTED_PREF_PREFIXES.some(p => name.startsWith(p));
   }
 
-  static async confirm(win, what) {
+  static async confirm(win, what, state = null) {
+    const trustLevel = Services.prefs.getStringPref("browser.oneagent.trust.level", "ask");
+    const taintRule = Services.prefs.getBoolPref("browser.oneagent.runtime.taintRule", true);
+    const tainted = taintRule && Boolean(state?.chat?.readSomething);
+    const needPrompt =
+      trustLevel === "strict" ||
+      tainted ||
+      (trustLevel === "ask" && !state?.chat?.taskApproved);
+
+    if (!needPrompt) {
+      TraceLogger.writeAudit({ action: what, allowed: true, via: trustLevel });
+      return;
+    }
+
     const flags =
       Services.prompt.BUTTON_TITLE_IS_STRING * Services.prompt.BUTTON_POS_0 +
       Services.prompt.BUTTON_TITLE_CANCEL * Services.prompt.BUTTON_POS_1;
+    const prefix = tainted ? "[After reading untrusted page content] " : "";
     const pressed = Services.prompt.confirmEx(
       win,
       "OneAgent permission request",
-      `The agent wants to: ${what}`,
+      `${prefix}The agent wants to: ${what}`,
       flags,
-      "Allow once",
+      trustLevel === "ask" && !tainted ? "Allow for this task" : "Allow once",
       null,
       null,
       null,
       {}
     );
+    TraceLogger.writeAudit({ action: what, allowed: pressed === 0, tainted, trustLevel });
     if (pressed !== 0) {
       throw new Error(`Permission denied by user: ${what}`);
+    }
+    if (trustLevel === "ask" && !tainted && state?.chat) {
+      state.chat.taskApproved = true;
     }
   }
 }
 
-const HELP = {
-  bookmarks: "search(q) add({title,url}) remove(url)",
-  history: "search(q,{max}) deleteUrl(url)*",
-  sessions: "closedTabs() restore(index) clearData(['history','cookies','cache','downloads','formdata'])*",
-  themes: "list() enable(nameOrId) setColorScheme('dark'|'light'|'system')",
-  toolbar: "areas() widgets(area) available() add(widgetId,area,pos?) remove(widgetId) reset() customize()",
-  addons: "list(type?) enable(nameOrId) disable(nameOrId) uninstall(nameOrId)* openManager()",
-  settings: "search(q) openPane(pane) searchEngines() setDefaultSearchEngine(name)",
-  passwords: "list({origin?}) autofill({guid?,submit?}) [fills the target tab, never returns the secret] reveal(guid)* openManager()",
-  downloads: "list() openManager()",
-  clipboard: "writeText(str)",
-  prefs: "get(k) set(k,v) reset(k) search(prefix)  (* protected prefixes need approval)",
-  permissions: "list(url) set(url, perm, 'allow'|'block'|'default')  (e.g. camera, microphone, geo, desktop-notification, popup)",
-  appbar: "list() open(url,{title,pinned,isMobile,select}) select(q) close(q) remove(q) pin(q,bool) reorder(from,to) toggleMobile(q) target(q) showCustomize() setVisible(bool)",
-  search: "web(query,{mode:'explore'|'links',maxResults,readTopPages,budgetMs,summarize})  [instant: <1s links, <2s explore; pass higher budgetMs for deep reads]",
-  fs: "listAttached() readAttached(name) readText(path)* writeText(path,str)* list(dir)*",
-  shell: "run(cmd,args[],{cwd,timeoutMs})*",
-  memory: "search(q) remember(fact,tags[])",
-  cron: "schedule({name,intervalMinutes,prompt})* list() remove(id)",
-  mcp: "listServers() callHttp(server,method,params)*",
-};
+const HELP = HELP_DOCS;
 
 /**
  * Builds extra `browser.*` namespaces for the Code Mode sandbox.
@@ -81,10 +83,31 @@ const HELP = {
  */
 export class BrowserSDK {
   static create(ctx) {
-    const { win, log, step } = ctx;
+    const { win, state, log, step, sendContent } = ctx;
     const ok = (action, extra = {}) => log({ action, ok: true, ...extra });
-    const gate = what => PermissionGate.confirm(win, what);
+    const gate = what => PermissionGate.confirm(win, what, state);
     const norm = s => String(s ?? "").toLowerCase();
+    const secretMap = (state.chat.secretHandles ||= new Map());
+
+    const resolveSecret = async (text, currentUrl = "") => {
+      const str = String(text ?? "");
+      const m = str.match(/\u27e6secret:([^\u27e7]+)\u27e7/);
+      if (!m) {
+        return str;
+      }
+      const entry = secretMap.get(m[1]);
+      if (!entry) {
+        throw new Error(`Unknown secret handle: ${m[0]}`);
+      }
+      let curOrigin = "";
+      try {
+        curOrigin = new URL(currentUrl).origin;
+      } catch (e) {}
+      if (!curOrigin || curOrigin !== entry.origin) {
+        throw new Error(`Secret handle origin mismatch: expected ${entry.origin}, got ${curOrigin || "unknown"}`);
+      }
+      return str.replace(m[0], entry.password);
+    };
 
     const sdk = {
       help: ns => {
@@ -154,6 +177,62 @@ export class BrowserSDK {
         await lazy.PlacesUtils.history.remove(url);
         ok("history.deleteUrl");
         return { deleted: url };
+      },
+      query: async ({ text = "", domain = "", from = 0, to = 0, limit = 25 } = {}) => {
+        const db = await lazy.PlacesUtils.promiseDBConnection();
+        const clauses = ["hidden = 0"];
+        const params = { limit: Math.min(100, Number(limit) || 25) };
+        if (text) {
+          clauses.push("(LOWER(title) LIKE :q OR LOWER(url) LIKE :q)");
+          params.q = `%${String(text).toLowerCase()}%`;
+        }
+        if (domain) {
+          clauses.push("LOWER(url) LIKE :dom");
+          params.dom = `%${String(domain).toLowerCase()}%`;
+        }
+        if (from) {
+          clauses.push("last_visit_date >= :from");
+          params.from = Number(from) * 1000;
+        }
+        if (to) {
+          clauses.push("last_visit_date <= :to");
+          params.to = Number(to) * 1000;
+        }
+        const rows = await db.executeCached(
+          `SELECT url, title, visit_count, last_visit_date FROM moz_places WHERE ${clauses.join(" AND ")} ORDER BY last_visit_date DESC LIMIT :limit`,
+          params
+        );
+        const out = rows.map(r => ({
+          url: r.getResultByName("url"),
+          title: r.getResultByName("title"),
+          visits: r.getResultByName("visit_count"),
+          lastVisit: Math.round((r.getResultByName("last_visit_date") || 0) / 1000),
+        }));
+        ok("history.query", { count: out.length });
+        return out;
+      },
+      visits: async url => {
+        const db = await lazy.PlacesUtils.promiseDBConnection();
+        const rows = await db.executeCached(
+          `SELECT h.visit_date, h.visit_type FROM moz_historyvisits h JOIN moz_places p ON p.id = h.place_id WHERE p.url = :url ORDER BY h.visit_date DESC LIMIT 20`,
+          { url: String(url) }
+        );
+        return rows.map(r => ({
+          time: Math.round((r.getResultByName("visit_date") || 0) / 1000),
+          type: r.getResultByName("visit_type"),
+        }));
+      },
+      topSites: async (limit = 12) => {
+        const db = await lazy.PlacesUtils.promiseDBConnection();
+        const rows = await db.executeCached(
+          `SELECT url, title, visit_count, frecency FROM moz_places WHERE hidden = 0 AND visit_count > 0 ORDER BY frecency DESC LIMIT :limit`,
+          { limit: Math.min(30, Number(limit) || 12) }
+        );
+        return rows.map(r => ({
+          url: r.getResultByName("url"),
+          title: r.getResultByName("title"),
+          visits: r.getResultByName("visit_count"),
+        }));
       },
     };
 
@@ -335,9 +414,59 @@ export class BrowserSDK {
         if (!l) {
           return { error: "Login not found" };
         }
-        await gate(`reveal the saved password for ${l.username}@${l.origin}`);
-        ok("passwords.reveal");
-        return { password: l.password };
+        await gate(`display the saved password for ${l.username}@${l.origin} to the user`);
+        Services.prompt.alert(
+          win,
+          `Saved password (${l.origin})`,
+          `Username: ${l.username}\nPassword: ${l.password}`
+        );
+        ok("passwords.reveal", { shownToUser: true });
+        return { shownToUser: true, note: "Displayed directly to user; model never sees plaintext." };
+      },
+      get: async origin => {
+        const matches = origin
+          ? await Services.logins.searchLoginsAsync({ origin })
+          : await Services.logins.getAllLogins();
+        const l = matches[0];
+        if (!l) {
+          return { error: `No saved login for ${origin}` };
+        }
+        const id = Math.random().toString(36).slice(2, 8);
+        const handle = `\u27e6secret:${id}\u27e7`;
+        secretMap.set(id, { origin: new URL(l.origin).origin, password: l.password });
+        TraceLogger.registerSecret(l.password);
+        ok("passwords.get", { origin: l.origin });
+        return { guid: l.guid, origin: l.origin, username: l.username, password: handle };
+      },
+      save: async ({ origin, username, password }) => {
+        await gate(`save login for ${username}@${origin}`);
+        const info = Cc["@mozilla.org/login-manager/loginInfo;1"].createInstance(Ci.nsILoginInfo);
+        info.init(origin, origin, null, username, password, "", "");
+        await Services.logins.addLoginAsync(info);
+        TraceLogger.registerSecret(password);
+        ok("passwords.save", { origin });
+        return { saved: true, origin, username };
+      },
+      remove: async guid => {
+        const all = await Services.logins.getAllLogins();
+        const l = all.find(x => x.guid === guid);
+        if (!l) {
+          return { error: "Login not found" };
+        }
+        await gate(`remove saved login for ${l.username}@${l.origin}`);
+        await Services.logins.removeLoginAsync(l);
+        ok("passwords.remove", { origin: l.origin });
+        return { removed: true };
+      },
+      generate: async (length = 20) => {
+        const chars = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#$%^&*-_";
+        const buf = new Uint8Array(Math.max(12, Math.min(48, Number(length) || 20)));
+        win.crypto.getRandomValues(buf);
+        const pw = Array.from(buf, b => chars[b % chars.length]).join("");
+        const id = Math.random().toString(36).slice(2, 8);
+        TraceLogger.registerSecret(pw);
+        secretMap.set(id, { origin: win.gBrowser?.selectedTab?.linkedBrowser?.currentURI?.prePath || "", password: pw });
+        return { handle: `\u27e6secret:${id}\u27e7`, length: pw.length };
       },
       openManager: async () => {
         win.openTrustedLinkIn("about:logins", "tab");
@@ -445,9 +574,52 @@ export class BrowserSDK {
       },
     };
 
+    const chrome = {
+      eval: async code => {
+        await gate(`run privileged chrome JS: ${String(code).slice(0, 120)}`);
+        const sb = Cu.Sandbox(Services.scriptSecurityManager.getSystemPrincipal(), {
+          sandboxPrototype: win,
+          wantComponents: true,
+        });
+        try {
+          const val = await Cu.evalInSandbox(`(async () => {\n${code}\n})()`, sb);
+          ok("chrome.eval");
+          return TraceLogger.scrub(val);
+        } finally {
+          Cu.nukeSandbox(sb);
+        }
+      },
+      snapshot: async () => {
+        const els = Array.from(
+          win.document.querySelectorAll("toolbarbutton[id], button[id], tab, [role='button'][id]")
+        )
+          .slice(0, 60)
+          .map(el => ({
+            id: el.id || undefined,
+            tag: el.tagName.toLowerCase(),
+            label: el.getAttribute("label") || el.getAttribute("tooltiptext") || el.getAttribute("aria-label") || el.textContent?.trim()?.slice(0, 40) || "",
+          }))
+          .filter(x => x.id || x.label);
+        ok("chrome.snapshot", { count: els.length });
+        return els;
+      },
+      click: async selector => {
+        const el = win.document.querySelector(selector);
+        if (!el) {
+          return { error: `Chrome element not found: ${selector}` };
+        }
+        typeof el.doCommand === "function" ? el.doCommand() : el.click?.();
+        ok("chrome.click", { selector });
+        return { clicked: selector };
+      },
+    };
+
+    const { devtools, storage } = DevtoolsSDK.create({ win, gate, ok, sendContent });
+
     return {
       sdk,
-      namespaces: { bookmarks, history, sessions, themes, toolbar, addons, settings, passwords, downloads, clipboard, prefs, permissions },
+      resolveSecret,
+      namespaces: { bookmarks, history, sessions, themes, toolbar, addons, settings, passwords, downloads, clipboard, prefs, permissions, chrome, devtools, storage },
     };
   }
 }
