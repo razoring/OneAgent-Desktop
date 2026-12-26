@@ -14,6 +14,7 @@ MOZ_SRC_FILES += [
     "core/Prompt.sys.mjs",
     "runtime/AgentLoop.sys.mjs",
     "runtime/BackgroundTargetPool.sys.mjs",
+    "runtime/Input.sys.mjs",
     "runtime/PageIndex.sys.mjs",
     "runtime/Sandbox.sys.mjs",
     "runtime/TraceLogger.sys.mjs",

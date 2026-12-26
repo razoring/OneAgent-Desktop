@@ -7,6 +7,7 @@ import { LLMTransport } from "moz-src:///browser/components/oneagent/core/LLMTra
 import { Prompt } from "moz-src:///browser/components/oneagent/core/Prompt.sys.mjs";
 import { AgentLoop } from "moz-src:///browser/components/oneagent/runtime/AgentLoop.sys.mjs";
 import { PageIndex } from "moz-src:///browser/components/oneagent/runtime/PageIndex.sys.mjs";
+import { Input } from "moz-src:///browser/components/oneagent/runtime/Input.sys.mjs";
 import {
   checkSyntax,
   normalizeCode,
@@ -1650,21 +1651,24 @@ export class DesktopMode {
         if (typeof opts === "boolean") {
           actualOpts = { submit: opts };
         }
-        reportStep(
-          actualOpts.brief || `Typing "${String(actualText).slice(0, 28)}"…`,
-          "type"
-        );
-        const res = await this._sendContentCommand(win, "type", {
+        const resolvedText = extra.resolveSecret
+          ? await extra.resolveSecret(String(actualText ?? ""), this._getAgentBrowser(win)?.currentURI?.spec || "")
+          : String(actualText ?? "");
+        const displayLabel = String(actualText).includes("\u27e6secret:") ? "[secret]" : String(actualText).slice(0, 28);
+        reportStep(actualOpts.brief || `Typing "${displayLabel}"…`, "type");
+        const cmdName = actualOpts.fast ? "type" : "typeChars";
+        const res = await this._sendContentCommand(win, cmdName, {
           target,
-          text: actualText,
+          text: resolvedText,
           submit: Boolean(actualOpts.submit),
           clear: actualOpts.clear !== false,
+          delayMs: actualOpts.fast ? 0 : 8,
         });
         if (res.ok && actualOpts.submit) {
           await this._waitForTabReady(win, this._getAgentBrowser(win), 2800, true);
         }
         logs.push({
-          action: `page.type(${JSON.stringify(target)}, ${JSON.stringify(actualText)})`,
+          action: `page.type(${JSON.stringify(target)}, ${JSON.stringify(displayLabel)})`,
           ok: Boolean(res.ok),
           error: res.error,
         });
@@ -2176,6 +2180,16 @@ export class DesktopMode {
       step: reportStep,
       attachedFiles,
     });
+    const inputAPI = Input.createPageInput({
+      sendContent: (cmd, args) => this._sendContentCommand(win, cmd, args, 8000),
+      log: e => logs.push(e),
+      reportStep,
+      resolveSecret: txt =>
+        extra.resolveSecret
+          ? extra.resolveSecret(txt, this._getAgentBrowser(win)?.currentURI?.spec || "")
+          : txt,
+    });
+    Object.assign(pageAPI, inputAPI);
     Object.assign(browserAPI, extra.namespaces, { search: sys.search });
 
     let sandbox = null;

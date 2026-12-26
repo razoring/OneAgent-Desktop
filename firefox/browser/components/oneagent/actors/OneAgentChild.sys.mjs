@@ -723,6 +723,71 @@ export class OneAgentChild extends JSWindowActorChild {
     });
   }
 
+  async _checkActionable(doc, win, el) {
+    if (!el || !el.isConnected) {
+      return { ok: false, reason: "Element not attached to DOM" };
+    }
+    try {
+      el.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+    } catch (e) {}
+    const st = win.getComputedStyle(el);
+    if (st.display === "none" || st.visibility === "hidden" || parseFloat(st.opacity) === 0) {
+      return { ok: false, reason: "Element is hidden" };
+    }
+    if (el.disabled || el.getAttribute?.("aria-disabled") === "true") {
+      return { ok: false, reason: "Element is disabled" };
+    }
+    const r = el.getBoundingClientRect();
+    if (r.width < 1 || r.height < 1) {
+      return { ok: false, reason: "Element has zero size" };
+    }
+    const cx = Math.max(1, Math.min((win.innerWidth || 1280) - 1, r.left + r.width / 2));
+    const cy = Math.max(1, Math.min((win.innerHeight || 800) - 1, r.top + r.height / 2));
+    const hit = doc.elementFromPoint(cx, cy);
+    if (hit && hit !== el && !el.contains(hit) && !hit.contains(el)) {
+      const blocker = hit.closest?.("button, a, [role='dialog'], dialog") || hit;
+      const bRef = blocker.matches?.(INTERACTIVE_SELECTOR) ? this._getRef(blocker) : blocker.id || blocker.tagName.toLowerCase();
+      return {
+        ok: false,
+        reason: `Covered by ${bRef} "${this._label(blocker).slice(0, 40)}"`,
+      };
+    }
+    return { ok: true, cx: Math.round(cx), cy: Math.round(cy) };
+  }
+
+  _sendChord(win, chord) {
+    const utils = win.windowUtils;
+    if (!utils) {
+      return false;
+    }
+    const parts = String(chord || "Enter").split("+").map(s => s.trim()).filter(Boolean);
+    const key = parts.pop() || "Enter";
+    let mods = 0;
+    for (const p of parts) {
+      const pl = p.toLowerCase();
+      if (pl === "ctrl" || pl === "control") {
+        mods |= 2;
+      } else if (pl === "alt" || pl === "option") {
+        mods |= 1;
+      } else if (pl === "shift") {
+        mods |= 4;
+      } else if (pl === "meta" || pl === "cmd" || pl === "command") {
+        mods |= 8;
+      }
+    }
+    const keyMap = {
+      Enter: 13, Escape: 27, Esc: 27, Tab: 9, Backspace: 8, Delete: 46,
+      ArrowDown: 40, ArrowUp: 38, ArrowLeft: 37, ArrowRight: 39,
+      Home: 36, End: 35, PageUp: 33, PageDown: 34, Space: 32, " ": 32,
+    };
+    const kc = keyMap[key] || (key.length === 1 ? key.toUpperCase().charCodeAt(0) : 0);
+    const cc = key.length === 1 ? key.charCodeAt(0) : (key === "Space" ? 32 : 0);
+    utils.sendKeyEvent("keydown", kc, cc, mods);
+    utils.sendKeyEvent("keypress", kc, cc, mods);
+    utils.sendKeyEvent("keyup", kc, cc, mods);
+    return true;
+  }
+
   async receiveMessage(msg) {
     if (msg.name !== "OneAgent:Command") {
       return undefined;
@@ -1039,6 +1104,10 @@ export class OneAgentChild extends JSWindowActorChild {
         if (!el) {
           return { ok: false, error: `Element not found: ${args.target}`, suggestions: this._suggestTargets(doc, win, args.target) };
         }
+        const check = await this._checkActionable(doc, win, el);
+        if (!check.ok && args.force !== true) {
+          return { ok: false, error: `Element not actionable: ${check.reason}` };
+        }
         const m = this._metrics(el, win);
         el.focus?.();
         const utils = win.windowUtils;
@@ -1224,6 +1293,158 @@ export class OneAgentChild extends JSWindowActorChild {
           }
         }
         return { ok: true };
+      }
+      if (cmd === "drag") {
+        const ptFor = t => {
+          if (t && typeof t === "object" && typeof t.x === "number" && typeof t.y === "number") {
+            return { el: doc.elementFromPoint(t.x, t.y), cx: Math.round(t.x), cy: Math.round(t.y) };
+          }
+          const el = this._resolveTarget(doc, win, t, false);
+          if (!el) {
+            return null;
+          }
+          const m = this._metrics(el, win);
+          return { el, cx: m.cx, cy: m.cy };
+        };
+        const a = ptFor(args.from);
+        const b = ptFor(args.to);
+        if (!a || !b) {
+          return { ok: false, error: `Drag ${!a ? "source" : "target"} not found` };
+        }
+        const utils = win.windowUtils;
+        const steps = Math.max(4, Math.min(30, Number(args.steps) || 12));
+        const holdMs = Math.max(0, Math.min(400, Number(args.holdMs) || 60));
+        const sleep = ms => new Promise(r => win.setTimeout(r, ms));
+        const beforeParent = a.el?.parentElement;
+        if (utils) {
+          try {
+            utils.sendMouseEvent("mousemove", a.cx, a.cy, 0, 0, 0);
+            utils.sendMouseEvent("mousedown", a.cx, a.cy, 0, 1, 0);
+            if (holdMs) {
+              await sleep(holdMs);
+            }
+            for (let i = 1; i <= steps; i++) {
+              const t = i / steps;
+              const eased = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+              const x = Math.round(a.cx + (b.cx - a.cx) * eased);
+              const y = Math.round(a.cy + (b.cy - a.cy) * eased);
+              utils.sendMouseEvent("mousemove", x, y, 0, 0, 0);
+              await sleep(12);
+            }
+            utils.sendMouseEvent("mouseup", b.cx, b.cy, 0, 1, 0);
+          } catch (e) {}
+        }
+        // HTML5 DnD fallback if draggable and DOM parent didn't change
+        let html5Used = false;
+        if (a.el && b.el && a.el.parentElement === beforeParent && a.el.draggable) {
+          try {
+            const dt = new win.DataTransfer();
+            a.el.dispatchEvent(new win.DragEvent("dragstart", { bubbles: true, cancelable: true, dataTransfer: dt, clientX: a.cx, clientY: a.cy }));
+            b.el.dispatchEvent(new win.DragEvent("dragenter", { bubbles: true, cancelable: true, dataTransfer: dt, clientX: b.cx, clientY: b.cy }));
+            b.el.dispatchEvent(new win.DragEvent("dragover", { bubbles: true, cancelable: true, dataTransfer: dt, clientX: b.cx, clientY: b.cy }));
+            b.el.dispatchEvent(new win.DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt, clientX: b.cx, clientY: b.cy }));
+            a.el.dispatchEvent(new win.DragEvent("dragend", { bubbles: true, cancelable: true, dataTransfer: dt, clientX: b.cx, clientY: b.cy }));
+            html5Used = true;
+          } catch (e) {}
+        }
+        return {
+          ok: true,
+          result: { from: [a.cx, a.cy], to: [b.cx, b.cy], html5Fallback: html5Used, moved: a.el?.parentElement !== beforeParent },
+        };
+      }
+      if (cmd === "mouse") {
+        const utils = win.windowUtils;
+        if (!utils) {
+          return { ok: false, error: "windowUtils unavailable" };
+        }
+        const x = Math.round(Number(args.x) || 0);
+        const y = Math.round(Number(args.y) || 0);
+        const btn = args.button === "right" ? 2 : args.button === "middle" ? 1 : 0;
+        if (args.op === "move") {
+          utils.sendMouseEvent("mousemove", x, y, 0, 0, 0);
+        } else if (args.op === "down") {
+          utils.sendMouseEvent("mousedown", x, y, btn, 1, 0);
+        } else if (args.op === "up") {
+          utils.sendMouseEvent("mouseup", x, y, btn, 1, 0);
+        } else if (args.op === "click") {
+          const clicks = args.double ? 2 : 1;
+          utils.sendMouseEvent("mousemove", x, y, 0, 0, 0);
+          for (let c = 1; c <= clicks; c++) {
+            utils.sendMouseEvent("mousedown", x, y, btn, c, 0);
+            utils.sendMouseEvent("mouseup", x, y, btn, c, 0);
+          }
+        } else if (args.op === "wheel") {
+          win.scrollBy({ top: Number(args.deltaY) || 300, left: Number(args.deltaX) || 0, behavior: "instant" });
+        }
+        return { ok: true, result: { op: args.op, x, y } };
+      }
+      if (cmd === "typeChars") {
+        const utils = win.windowUtils;
+        const text = String(args.text ?? "");
+        const el = args.target ? this._resolveTarget(doc, win, args.target, true) : doc.activeElement;
+        if (el) {
+          el.focus?.();
+        }
+        const delayMs = Math.max(0, Math.min(80, Number(args.delayMs) || 8));
+        const sleep = ms => new Promise(r => win.setTimeout(r, ms));
+        if (args.clear && el && !el.isContentEditable && "value" in el) {
+          el.value = "";
+          el.dispatchEvent(new win.Event("input", { bubbles: true }));
+        }
+        for (const ch of text) {
+          const kc = ch.toUpperCase().charCodeAt(0);
+          const cc = ch.charCodeAt(0);
+          if (utils) {
+            try {
+              utils.sendKeyEvent("keydown", kc, cc, 0);
+              utils.sendKeyEvent("keypress", kc, cc, 0);
+              utils.sendKeyEvent("keyup", kc, cc, 0);
+            } catch (e) {}
+          }
+          if (el) {
+            if (el.isContentEditable) {
+              el.textContent = (el.textContent || "") + ch;
+            } else if ("value" in el) {
+              const proto = el.tagName === "TEXTAREA" ? win.HTMLTextAreaElement?.prototype : win.HTMLInputElement?.prototype;
+              const desc = proto ? Object.getOwnPropertyDescriptor(proto, "value") : null;
+              const next = (el.value || "") + ch;
+              if (desc?.set) {
+                desc.set.call(el, next);
+              } else {
+                el.value = next;
+              }
+            }
+            el.dispatchEvent(new win.Event("input", { bubbles: true }));
+          }
+          if (delayMs) {
+            await sleep(delayMs);
+          }
+        }
+        if (el) {
+          el.dispatchEvent(new win.Event("change", { bubbles: true }));
+        }
+        if (args.submit) {
+          this._sendChord(win, "Enter");
+          if (el?.form) {
+            el.form.requestSubmit ? el.form.requestSubmit() : el.form.submit();
+          }
+        }
+        return { ok: true, result: { typed: text.length } };
+      }
+      if (cmd === "pressChord") {
+        const ok = this._sendChord(win, args.chord);
+        return ok ? { ok: true, result: { chord: args.chord } } : { ok: false, error: "windowUtils unavailable" };
+      }
+      if (cmd === "slider") {
+        const el = this._resolveTarget(doc, win, args.target, false);
+        if (!el || el.type !== "range") {
+          return { ok: false, error: `Range input not found: ${args.target}` };
+        }
+        const desc = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value");
+        desc.set.call(el, String(args.value));
+        el.dispatchEvent(new win.Event("input", { bubbles: true }));
+        el.dispatchEvent(new win.Event("change", { bubbles: true }));
+        return { ok: true, result: { value: el.value } };
       }
       if (cmd === "eval") {
         const sb = Cu.Sandbox([win], { sandboxPrototype: win, wantXrays: false });
