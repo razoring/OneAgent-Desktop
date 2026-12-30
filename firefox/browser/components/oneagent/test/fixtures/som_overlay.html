@@ -1,0 +1,30 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>SoM Shadow Overlay Fixture</title></head>
+<body>
+  <header>
+    <a href="#home">Home</a>
+    <a href="#deals">Deals</a>
+    <input type="text" placeholder="Search" aria-label="Search">
+  </header>
+  <main>
+    <button id="covered" onclick="window.clicked = true">Covered button</button>
+  </main>
+  <tmms-challenge id="challenge"></tmms-challenge>
+  <script>
+    const host = document.getElementById("challenge");
+    const root = host.attachShadow({ mode: "open" });
+    root.innerHTML = `
+      <style>
+        :host { position: fixed; inset: 0; z-index: 9999; background: rgba(0,0,0,.4); }
+        .box { position: absolute; top: 120px; left: 120px; width: 300px; height: 160px; background: white; padding: 16px; }
+      </style>
+      <div class="box">
+        <p>Check the box to continue</p>
+        <label><input type="checkbox" id="human"> I am human</label>
+        <button id="continue">Continue shopping</button>
+      </div>
+    `;
+  </script>
+</body>
+</html>

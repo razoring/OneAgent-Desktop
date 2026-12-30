@@ -58,6 +58,50 @@ add_task(async function test_oneagent_core_modules() {
   );
 });
 
+add_task(async function test_prompt_generic_guidance() {
+  const { Prompt } = ChromeUtils.importESModule(
+    "moz-src:///browser/components/oneagent/core/Prompt.sys.mjs"
+  );
+  const sys = Prompt.buildSystem("TestModel", "go to example.org and find the cheapest listed item");
+  ok(sys.includes("browser.navigate(url)"), "Destination task hints at navigation");
+  ok(sys.includes("page.screenshot()"), "Blocked action instructs visual re-observation");
+  ok(sys.includes("I'm not a robot") && sys.includes("I am human"), "Challenge cues are generic");
+  ok(sys.includes("page.scroll(\"down\")"), "Finding tasks instruct scrolling");
+  ok(sys.includes("page.products()"), "Ranking tasks mention structured extraction");
+  ok(!/amazon|rtx|5060|1207/i.test(sys), "No site- or product-specific strings in system prompt");
+  ok(Prompt.classifyTask("go to example.org and compare prices").wantsSite, "Explicit site detected");
+});
+
+add_task(async function test_som_shadow_overlay() {
+  await BrowserTestUtils.withNewTab(
+    { gBrowser, url: FIXTURE_BASE + "som_overlay.html" },
+    async browser => {
+      const { OneAgentParent } = ChromeUtils.importESModule(
+        "moz-src:///browser/components/oneagent/actors/OneAgentParent.sys.mjs"
+      );
+      const send = (cmd, args = {}) => OneAgentParent.sendToBrowser(browser, cmd, args, 15000);
+
+      const obs = await send("observe");
+      ok(obs.ok, "observe ok");
+      const labels = (obs.result.elements || []).map(e => e.label);
+      ok(labels.some(l => l.includes("I am human")), "Shadow overlay checkbox in observe elements");
+      ok(labels.some(l => l.includes("Continue shopping")), "Shadow overlay button in observe elements");
+      ok(
+        obs.result.elements.findIndex(e => e.label.includes("I am human")) < 5,
+        "Overlay controls floated ahead of header clutter"
+      );
+
+      const som = await send("annotateSom");
+      ok(som.ok, "annotateSom ok");
+      ok(
+        (som.result.marks || []).some(m => m.label.includes("I am human")),
+        "Shadow overlay checkbox marked in SoM"
+      );
+
+    }
+  );
+});
+
 add_task(async function test_universal_serp_parser() {
   const { extractSerpHeuristic } = ChromeUtils.importESModule(
     "moz-src:///browser/components/oneagent/sdk/DomainsSystem.sys.mjs"

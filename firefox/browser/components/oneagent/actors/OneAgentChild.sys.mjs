@@ -180,8 +180,15 @@ export class OneAgentChild extends JSWindowActorChild {
       el.getAttribute?.("tooltiptext") ||
       el.innerText?.replace(/\s+/g, " ")?.trim()?.slice(0, 70) ||
       el.textContent?.replace(/\s+/g, " ")?.trim()?.slice(0, 70) ||
-      el.value?.toString()?.slice(0, 40) ||
+      el.labels?.[0]?.textContent?.replace(/\s+/g, " ")?.trim()?.slice(0, 70) ||
+      (el.type === "checkbox" || el.type === "radio" ? "" : el.value?.toString()?.slice(0, 40)) ||
       el.getAttribute?.("alt") ||
+      (["checkbox", "radio"].includes(el.type) || el.tagName === "BUTTON"
+        ? (() => {
+            const p = el.parentElement?.innerText?.replace(/\s+/g, " ")?.trim();
+            return p && p.length <= 120 ? p.slice(0, 70) : "";
+          })()
+        : "") ||
       el.id ||
       el.tagName?.toLowerCase() ||
       ""
@@ -194,6 +201,9 @@ export class OneAgentChild extends JSWindowActorChild {
     const visit = node => {
       if (!node || typeof node.querySelectorAll !== "function") {
         return;
+      }
+      if (node.shadowRoot) {
+        visit(node.shadowRoot);
       }
       for (const el of node.querySelectorAll(selector)) {
         if (!seen.has(el)) {
@@ -687,6 +697,22 @@ export class OneAgentChild extends JSWindowActorChild {
     }
   }
 
+  _composedParent(el) {
+    return el?.parentElement || el?.getRootNode?.()?.host || null;
+  }
+
+  _hitTest(doc, x, y) {
+    let hit = doc.elementFromPoint?.(x, y);
+    for (let i = 0; i < 8 && hit?.shadowRoot; i++) {
+      const inner = hit.shadowRoot.elementFromPoint?.(x, y);
+      if (!inner || inner === hit) {
+        break;
+      }
+      hit = inner;
+    }
+    return hit;
+  }
+
   _isInOverlay(doc, win, el) {
     let cur = el;
     while (cur && cur !== doc.body && cur !== doc.documentElement) {
@@ -704,7 +730,7 @@ export class OneAgentChild extends JSWindowActorChild {
           return true;
         }
       }
-      cur = cur.parentElement;
+      cur = this._composedParent(cur);
     }
     return false;
   }
@@ -714,8 +740,15 @@ export class OneAgentChild extends JSWindowActorChild {
     const vh = win.innerHeight || 800;
     const cx = Math.max(1, Math.min(vw - 1, r.left + r.width / 2));
     const cy = Math.max(1, Math.min(vh - 1, r.top + r.height / 2));
-    const hit = doc.elementFromPoint(cx, cy);
-    return Boolean(hit && hit !== el && !el.contains(hit) && !hit.contains(el));
+    const hit = this._hitTest(doc, cx, cy);
+    const path = hit?.composedPath?.();
+    return Boolean(
+      hit &&
+      hit !== el &&
+      !path?.includes(el) &&
+      !el.contains(hit) &&
+      !hit.contains(el)
+    );
   }
 
   _describeBlockerControls(doc, win, hit) {
@@ -738,7 +771,7 @@ export class OneAgentChild extends JSWindowActorChild {
       if (cur.querySelectorAll(INTERACTIVE_SELECTOR).length >= 2) {
         container = cur;
       }
-      cur = cur.parentElement;
+      cur = this._composedParent(cur);
     }
     // Check sibling dialog container if hit is a dimmed backdrop div
     let controls = this._queryAllDeep(container, INTERACTIVE_SELECTOR);
@@ -918,7 +951,7 @@ export class OneAgentChild extends JSWindowActorChild {
     }
     const cx = Math.max(1, Math.min((win.innerWidth || 1280) - 1, r.left + r.width / 2));
     const cy = Math.max(1, Math.min((win.innerHeight || 800) - 1, r.top + r.height / 2));
-    const hit = doc.elementFromPoint(cx, cy);
+    const hit = this._hitTest(doc, cx, cy);
     if (hit && hit !== el && !el.contains(hit) && !hit.contains(el)) {
       const blocker = hit.closest?.("button, a, [role='dialog'], dialog") || hit;
       const bRef = blocker.matches?.(INTERACTIVE_SELECTOR) ? this._getRef(blocker) : blocker.id || blocker.tagName.toLowerCase();
@@ -1158,12 +1191,12 @@ export class OneAgentChild extends JSWindowActorChild {
         const seenUrls = new Set();
         const rows = [];
         const hasAcceptedAncestor = node => {
-          let p = node.parentElement;
+          let p = this._composedParent(node);
           while (p) {
             if (acceptedCards.has(p)) {
               return true;
             }
-            p = p.parentElement;
+            p = this._composedParent(p);
           }
           return false;
         };
@@ -1294,7 +1327,11 @@ export class OneAgentChild extends JSWindowActorChild {
         }
         const check = await this._checkActionable(doc, win, el);
         if (!check.ok && args.force !== true) {
-          return { ok: false, error: `Element not actionable: ${check.reason}` };
+          return {
+            ok: false,
+            error: `Element not actionable: ${check.reason}`,
+            blockerControls: check.blockerControls,
+          };
         }
         const m = this._metrics(el, win);
         const x = check.cx ?? m.cx;
