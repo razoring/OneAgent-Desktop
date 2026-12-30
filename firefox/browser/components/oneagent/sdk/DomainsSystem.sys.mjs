@@ -12,6 +12,7 @@ const lazy = {};
 ChromeUtils.defineESModuleGetters(lazy, {
   Subprocess: "resource://gre/modules/Subprocess.sys.mjs",
   BrowserWindowTracker: "resource:///modules/BrowserWindowTracker.sys.mjs",
+  SearchService: "moz-src:///toolkit/components/search/SearchService.sys.mjs",
 });
 
 function oneAgentDir() {
@@ -450,16 +451,16 @@ export class DomainsSystem {
       },
     };
 
-    const getDefaultEngine = () => {
+    const getDefaultEngine = async () => {
       try {
-        return Services.search?.defaultEngine || null;
+        return await lazy.SearchService.getDefault();
       } catch (e) {
         return null;
       }
     };
 
     const fetchDefaultSerp = async (query, maxResults, budgetMs) => {
-      const eng = getDefaultEngine();
+      const eng = await getDefaultEngine();
       const engName = eng?.name || "default";
       let serpUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`;
       try {
@@ -603,10 +604,11 @@ export class DomainsSystem {
       if (!q) {
         return { error: "query required" };
       }
-      let eng = getDefaultEngine();
+      let eng = await getDefaultEngine();
       if (opts.engine) {
         try {
-          eng = Services.search?.getEngineByName?.(opts.engine) || eng;
+          await lazy.SearchService.init();
+          eng = lazy.SearchService.getEngineByName(opts.engine) || eng;
         } catch (e) {}
       }
       const url =
@@ -673,7 +675,8 @@ export class DomainsSystem {
         if (!targets) {
           const serpUrls = [];
           try {
-            const defUri = Services.search?.getDefault?.()?.getSubmission(query, null, "search")?.uri?.spec;
+            const defEng = await getDefaultEngine();
+            const defUri = defEng?.getSubmission?.(query, null, "search")?.uri?.spec;
             if (defUri && /^https?:\/\//i.test(defUri)) {
               serpUrls.push(defUri);
             }

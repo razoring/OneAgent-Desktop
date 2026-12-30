@@ -1930,6 +1930,17 @@ export class DesktopMode {
           text: obs.ok ? (obs.result.text || "").slice(0, 600) : "",
           elements: obs.ok ? (obs.result.elements || []).slice(0, 15).map(e => this._compactElement(e)) : [],
         };
+        const aboutHints = {
+          "about:preferences": 'Use browser.settings.* (searchEngines, setDefaultSearchEngine, search, openPane) or browser.prefs.* instead of clicking Settings UI. Call sdk.help("settings") or sdk.help("prefs").',
+          "about:config": 'Use browser.prefs.* (get, set, reset, search) instead of about:config UI. Call sdk.help("prefs").',
+          "about:addons": 'Use browser.addons.* (list, enable, disable, uninstall) instead of about:addons UI. Call sdk.help("addons").',
+          "about:logins": 'Use browser.passwords.* (list, get, autofill, save) instead of about:logins UI. Call sdk.help("passwords").',
+          "about:downloads": 'Use browser.downloads.* (list, start, cancel) instead of about:downloads UI. Call sdk.help("downloads").',
+        };
+        const aboutKey = Object.keys(aboutHints).find(k => String(info.url || "").startsWith(k));
+        if (aboutKey) {
+          info.hint = aboutHints[aboutKey];
+        }
         logs.push({ action: `browser.navigate(${JSON.stringify(fullUrl)})`, ok: true, url: info.url });
         return info;
       },
@@ -2359,7 +2370,17 @@ export class DesktopMode {
           : txt,
     });
     Object.assign(pageAPI, inputAPI);
-    Object.assign(browserAPI, extra.namespaces, { search: sys.search });
+    const wrappedSearch = {
+      ...sys.search,
+      open: async (query, opts = {}) => {
+        const res = await sys.search.open(query, opts);
+        if (res?.opened) {
+          await this._waitForTabReady(win, this._getAgentBrowser(win), 5000, true);
+        }
+        return res;
+      },
+    };
+    Object.assign(browserAPI, extra.namespaces, { search: wrappedSearch });
 
     let sandbox = null;
     try {
@@ -2481,6 +2502,13 @@ export class DesktopMode {
         msg += " — page.grep() returns { url, count, hits } (await it directly; no .all()).";
       } else if (/locator is not a function/i.test(msg)) {
         msg += " — Use page.query(sel) or page.grep(pat) instead of Playwright locator().";
+      } else if (/\b(tabs|settings|history|bookmarks|addons|themes|toolbar|passwords|downloads|prefs|permissions|devtools|storage|appbar|clipboard)\s+is not defined/i.test(msg)) {
+        const ns = msg.match(/\b(tabs|settings|history|bookmarks|addons|themes|toolbar|passwords|downloads|prefs|permissions|devtools|storage|appbar|clipboard)\b/i)?.[1];
+        msg += ` — Use browser.${ns}.* instead of bare ${ns}.* (call sdk.help("${ns}") for methods).`;
+      } else if (/\.(?:match|includes)\s+is not a function/i.test(msg)) {
+        msg += " — page.text() returns {url,totalLen,offset,text} and page.read() returns {url,title,view,totalLen}; access .text or .view.";
+      } else if (/can't access property "(?:filter|map|concat|slice|forEach|find|length)".*\.(?:items|hits|value)\s+is undefined/i.test(msg)) {
+        msg += " — The JS variable you stored is already a plain Array (only truncated display output wraps it in {items:[...]}). Call .filter()/.map() directly on your $state variable, NOT .items, .hits, or .value.";
       }
       return {
         ok: false,

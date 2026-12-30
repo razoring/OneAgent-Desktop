@@ -16,6 +16,7 @@ ChromeUtils.defineESModuleGetters(lazy, {
   PREFERENCES_NAV_MAP:
     "moz-src:///browser/components/aiwindow/models/PreferencesNavMap.sys.mjs",
   SitePermissions: "resource:///modules/SitePermissions.sys.mjs",
+  SearchService: "moz-src:///toolkit/components/search/SearchService.sys.mjs",
 });
 
 const PROTECTED_PREF_PREFIXES = [
@@ -367,15 +368,22 @@ export class BrowserSDK {
         ok("settings.openPane");
         return { opened: pane };
       },
-      searchEngines: async () => (await Services.search.getVisibleEngines()).map(e => e.name),
+      searchEngines: async () => (await lazy.SearchService.getVisibleEngines()).map(e => e.name),
       setDefaultSearchEngine: async name => {
-        const e = Services.search.getEngineByName(name);
+        await lazy.SearchService.init();
+        const want = String(name || "").trim();
+        let e = lazy.SearchService.getEngineByName(want);
         if (!e) {
-          return { error: `Engine not found: ${name}` };
+          const all = await lazy.SearchService.getVisibleEngines();
+          e = all.find(x => x.name.toLowerCase() === want.toLowerCase()) ||
+            all.find(x => x.name.toLowerCase().includes(want.toLowerCase()));
+          if (!e) {
+            return { error: `Engine not found: ${want}`, available: all.map(x => x.name) };
+          }
         }
-        await Services.search.setDefault(e, Ci.nsISearchService.CHANGE_REASON_USER);
+        await lazy.SearchService.setDefault(e, lazy.SearchService.CHANGE_REASON.USER);
         ok("settings.setDefaultSearchEngine");
-        return { default: name };
+        return { default: e.name };
       },
     };
 

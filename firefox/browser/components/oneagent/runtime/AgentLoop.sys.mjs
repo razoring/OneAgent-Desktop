@@ -17,8 +17,20 @@ function formatWorkingMemory(userText, state, lastSummary) {
   let statePreview = "(empty)";
   if (keys.length) {
     try {
+      const describeVal = v => {
+        if (Array.isArray(v)) {
+          const sample = v[0] && typeof v[0] === "object" ? `{${Object.keys(v[0]).slice(0, 6).join(",")}}` : typeof v[0];
+          return `Array(${v.length})[${sample}]`;
+        }
+        if (v && typeof v === "object") {
+          return `{${Object.keys(v).slice(0, 6).join(",")}}`;
+        }
+        return JSON.stringify(v);
+      };
       const raw = JSON.stringify(stObj);
-      statePreview = raw.length <= 500 ? raw : `${raw.slice(0, 497)}...`;
+      statePreview = raw.length <= 420
+        ? `${raw} | types: ${keys.map(k => `${k}=${describeVal(stObj[k])}`).join(", ")}`
+        : keys.map(k => `${k}=${describeVal(stObj[k])}`).join(", ");
     } catch (e) {
       statePreview = keys.join(", ");
     }

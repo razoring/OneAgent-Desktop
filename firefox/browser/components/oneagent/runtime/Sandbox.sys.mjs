@@ -121,7 +121,7 @@ export function capReturn(value, maxChars) {
       shown: out.length,
       total: scrubbed.length,
       items: out,
-      hint: `Showing ${out.length}/${scrubbed.length} complete items. Use page.grep("term"), page.query(sel), or slice the array in JS.`,
+      hint: `Showing ${out.length}/${scrubbed.length} complete items. (Display wrapper only — your JS variable is still a plain Array; use arr.filter/map/slice, NOT arr.items or arr.value.)`,
     };
   }
   if (scrubbed && typeof scrubbed === "object") {
