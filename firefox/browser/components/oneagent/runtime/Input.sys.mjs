@@ -7,9 +7,11 @@
  *
  * Design decision: after reviewing `remote/shared/webdriver/Actions.sys.mjs`,
  * it is tightly coupled to Remote Agent `State` and WebDriver BiDi dispatch
- * plumbing. Using a lean `windowUtils` command bridge in `OneAgentChild` gives
- * us trusted pointer/keyboard/wheel events, eased drag gestures with HTML5 DnD
- * fallback, and hit-test actionability checks without Remote Agent coupling.
+ * plumbing. The native trusted-input engine in `OneAgentInput.sys.mjs`
+ * (Window.synthesizeMouseEvent + nsITextInputProcessor, running in
+ * `OneAgentChild`) gives us trusted pointer/keyboard/wheel events, eased drag
+ * gestures with a synthesized HTML5 DnD session, and hit-test actionability
+ * checks without Remote Agent coupling.
  */
 export class Input {
   static createPageInput({ sendContent, log, reportStep, resolveSecret }) {
@@ -20,6 +22,7 @@ export class Input {
         to,
         steps: Number(opts.steps) || 12,
         holdMs: Number(opts.holdMs) || 80,
+        html5: opts.html5,
       });
       log({ action: `page.drag(${JSON.stringify(from)}, ${JSON.stringify(to)})`, ok: Boolean(res.ok), error: res.error });
       return res.ok ? res.result : { error: res.error };
@@ -49,6 +52,29 @@ export class Input {
       },
     };
 
+    const pointer = {
+      down: async (x, y, opts = {}) => {
+        const res = await sendContent("pointer", { op: "down", x, y, button: opts.button || "left", pressure: opts.pressure });
+        return res.ok ? res.result : { error: res.error };
+      },
+      move: async (x, y, opts = {}) => {
+        const res = await sendContent("pointer", { op: "move", x, y, steps: opts.steps, pressure: opts.pressure });
+        return res.ok ? res.result : { error: res.error };
+      },
+      up: async (x, y, opts = {}) => {
+        const res = await sendContent("pointer", { op: "up", x, y, button: opts.button || "left" });
+        return res.ok ? res.result : { error: res.error };
+      },
+      click: async (x, y, opts = {}) => {
+        const res = await sendContent("pointer", { op: "click", x, y, button: opts.button || "left", double: Boolean(opts.double), pressure: opts.pressure });
+        return res.ok ? res.result : { error: res.error };
+      },
+      wheel: async (deltaY = 300, opts = {}) => {
+        const res = await sendContent("pointer", { op: "wheel", x: opts.x, y: opts.y, deltaY, deltaX: opts.deltaX || 0 });
+        return res.ok ? res.result : { error: res.error };
+      },
+    };
+
     const keyboard = {
       type: async (text, opts = {}) => {
         const resolved = resolveSecret ? await resolveSecret(String(text ?? "")) : String(text ?? "");
@@ -73,6 +99,6 @@ export class Input {
       return res.ok ? res.result : { error: res.error };
     };
 
-    return { drag, mouse, keyboard, slider };
+    return { drag, mouse, pointer, keyboard, slider };
   }
 }

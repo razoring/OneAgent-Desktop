@@ -5,3 +5,5 @@ support-files = [
 ]
 
 ["browser_oneagent_eval.js"]
+
+["browser_oneagent_native_input.js"]

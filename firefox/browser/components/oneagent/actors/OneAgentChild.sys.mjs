@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
+import { NativeInput } from "moz-src:///browser/components/oneagent/actors/OneAgentInput.sys.mjs";
+
 const INTERACTIVE_SELECTOR = [
   "a[href]",
   "button",
@@ -40,6 +42,11 @@ export class OneAgentChild extends JSWindowActorChild {
     this._styledWins = new WeakSet();
     this._highlightRanges = new WeakMap();
     this._nextId = 0;
+  }
+
+  get _input() {
+    this._inputInst ||= new NativeInput(this.contentWindow);
+    return this._inputInst;
   }
 
   _landmarkFor(el) {
@@ -322,10 +329,7 @@ export class OneAgentChild extends JSWindowActorChild {
         partial = el;
       }
     }
-    return (
-      partial ||
-      (preferInput ? this._queryAllDeep(doc, "input, textarea, [contenteditable='true']")[0] || null : null)
-    );
+    return partial || null;
   }
 
   _metrics(el, win) {
@@ -645,11 +649,88 @@ export class OneAgentChild extends JSWindowActorChild {
     } catch (e) {}
   }
 
+  _cleanUrl(rawUrl) {
+    if (!rawUrl) {
+      return "";
+    }
+    try {
+      const u = new URL(String(rawUrl));
+      u.hash = "";
+      u.pathname = u.pathname.replace(/\/ref=[^/]+$/i, "");
+      for (const k of Array.from(u.searchParams.keys())) {
+        const v = u.searchParams.get(k) || "";
+        if (/^(?:utm_|fbclid$|gclid$|mc_eid$|dib$|dib_tag$|crid$|sprefix$|qid$|ref$|pf_rd_)/i.test(k) || v.length > 80) {
+          u.searchParams.delete(k);
+        }
+      }
+      return u.href;
+    } catch (e) {
+      return String(rawUrl).split("#")[0];
+    }
+  }
+
+  _canonicalProductKey(rawUrl) {
+    const cleaned = this._cleanUrl(rawUrl);
+    try {
+      const u = new URL(cleaned);
+      u.pathname = u.pathname.replace(/\/+$/, "");
+      return `${u.origin}${u.pathname}${u.search}`.toLowerCase();
+    } catch (e) {
+      return cleaned.toLowerCase();
+    }
+  }
+
   _annotateSom(doc, win) {
     this._clearSom(doc);
-    const items = this._collectElements(doc, win, { scope: "viewport" }).slice(0, 60);
+    const allItems = this._collectElements(doc, win, { scope: "viewport" });
     const root = doc.documentElement || doc.body;
-    if (!root || !items.length) {
+    if (!root || !allItems.length) {
+      return [];
+    }
+    // Prioritize main/content/form elements over header/nav/footer clutter
+    const prio = item => {
+      const el = this._refToEl.get(item.ref);
+      if (!el) {
+        return 0;
+      }
+      if (el.closest("main, [role='main'], article, form, dialog, [role='dialog']")) {
+        return 3;
+      }
+      if (el.closest("header, nav, footer, [role='navigation'], [role='banner']")) {
+        return 1;
+      }
+      return 2;
+    };
+    const sorted = allItems
+      .map(item => ({ item, p: prio(item), el: this._refToEl.get(item.ref) }))
+      .filter(x => x.el)
+      .sort((a, b) => b.p - a.p);
+
+    const acceptedRects = [];
+    const selected = [];
+    for (const { item, el } of sorted) {
+      if (selected.length >= 50) {
+        break;
+      }
+      const r = el.getBoundingClientRect();
+      if (r.width < 6 || r.height < 6) {
+        continue;
+      }
+      // Skip duplicate marks that sit virtually on top of an already marked element
+      const dup = acceptedRects.some(a => {
+        const ix = Math.max(0, Math.min(a.right, r.right) - Math.max(a.left, r.left));
+        const iy = Math.max(0, Math.min(a.bottom, r.bottom) - Math.max(a.top, r.top));
+        const inter = ix * iy;
+        const minArea = Math.min(a.width * a.height, r.width * r.height);
+        return minArea > 0 && inter / minArea > 0.85;
+      });
+      if (dup) {
+        continue;
+      }
+      acceptedRects.push(r);
+      selected.push({ item, r });
+    }
+    if (!selected.length) {
       return [];
     }
     if (!this._somStyledWins?.has(win)) {
@@ -666,16 +747,9 @@ export class OneAgentChild extends JSWindowActorChild {
     const overlay = doc.createElement("div");
     overlay.id = "oneagent-som-overlay";
     const colors = ["#ef4444", "#2563eb", "#059669", "#d97706", "#7c3aed"];
+    const tagRects = [];
     const marks = [];
-    items.forEach((item, idx) => {
-      const el = this._refToEl.get(item.ref);
-      if (!el) {
-        return;
-      }
-      const r = el.getBoundingClientRect();
-      if (r.width < 4 || r.height < 4) {
-        return;
-      }
+    selected.forEach(({ item, r }, idx) => {
       const col = colors[idx % colors.length];
       const box = doc.createElement("div");
       box.className = "oa-som-box";
@@ -686,8 +760,19 @@ export class OneAgentChild extends JSWindowActorChild {
       box.style.borderColor = col;
       const tag = doc.createElement("span");
       tag.className = "oa-som-tag";
-      tag.style.left = `${Math.max(0, Math.round(r.left))}px`;
-      tag.style.top = `${Math.max(0, Math.round(r.top) - 14)}px`;
+      let tx = Math.max(0, Math.round(r.left));
+      let ty = r.top >= 15 ? Math.round(r.top) - 14 : Math.max(0, Math.round(r.top));
+      const tw = 24;
+      const th = 14;
+      for (let nudge = 0; nudge < 3; nudge++) {
+        if (!tagRects.some(tr => tx < tr.x + tw && tx + tw > tr.x && ty < tr.y + th && ty + th > tr.y)) {
+          break;
+        }
+        tx = Math.min((win.innerWidth || 1280) - tw, tx + tw + 2);
+      }
+      tagRects.push({ x: tx, y: ty });
+      tag.style.left = `${tx}px`;
+      tag.style.top = `${ty}px`;
       tag.style.backgroundColor = col;
       tag.textContent = item.ref.slice(1);
       overlay.append(box, tag);
@@ -755,39 +840,6 @@ export class OneAgentChild extends JSWindowActorChild {
     return { ok: true, cx: Math.round(cx), cy: Math.round(cy) };
   }
 
-  _sendChord(win, chord) {
-    const utils = win.windowUtils;
-    if (!utils) {
-      return false;
-    }
-    const parts = String(chord || "Enter").split("+").map(s => s.trim()).filter(Boolean);
-    const key = parts.pop() || "Enter";
-    let mods = 0;
-    for (const p of parts) {
-      const pl = p.toLowerCase();
-      if (pl === "ctrl" || pl === "control") {
-        mods |= 2;
-      } else if (pl === "alt" || pl === "option") {
-        mods |= 1;
-      } else if (pl === "shift") {
-        mods |= 4;
-      } else if (pl === "meta" || pl === "cmd" || pl === "command") {
-        mods |= 8;
-      }
-    }
-    const keyMap = {
-      Enter: 13, Escape: 27, Esc: 27, Tab: 9, Backspace: 8, Delete: 46,
-      ArrowDown: 40, ArrowUp: 38, ArrowLeft: 37, ArrowRight: 39,
-      Home: 36, End: 35, PageUp: 33, PageDown: 34, Space: 32, " ": 32,
-    };
-    const kc = keyMap[key] || (key.length === 1 ? key.toUpperCase().charCodeAt(0) : 0);
-    const cc = key.length === 1 ? key.charCodeAt(0) : (key === "Space" ? 32 : 0);
-    utils.sendKeyEvent("keydown", kc, cc, mods);
-    utils.sendKeyEvent("keypress", kc, cc, mods);
-    utils.sendKeyEvent("keyup", kc, cc, mods);
-    return true;
-  }
-
   async receiveMessage(msg) {
     if (msg.name !== "OneAgent:Command") {
       return undefined;
@@ -841,12 +893,18 @@ export class OneAgentChild extends JSWindowActorChild {
               return;
             }
             depth += 1;
+          } else if (el.children.length === 0) {
+            const txt = (el.textContent || "").replace(/\s+/g, " ").trim().slice(0, 80);
+            if (txt.length >= 2) {
+              emit(depth, `"${txt}"`);
+            }
+            return;
           }
           let prevSig = "";
           let repeat = 0;
           for (const ch of el.children) {
-            const sig = `${ch.tagName}:${ch.className || ""}`;
-            if (sig === prevSig && ch.tagName === "LI") {
+            const sig = `${ch.tagName}:${typeof ch.className === "string" ? ch.className : ""}`;
+            if (sig === prevSig && ["LI", "TR", "OPTION"].includes(ch.tagName)) {
               repeat++;
               if (repeat > 3) {
                 continue;
@@ -998,21 +1056,51 @@ export class OneAgentChild extends JSWindowActorChild {
       if (cmd === "products") {
         const max = Number(args.max) || 30;
         const priceRe = /(?:(CA\$|C\$|US\$|USD|CAD|EUR|GBP|€|£|\$)\s*(\d{1,3}(?:[,\s]\d{3})*(?:\.\d{2})|\d{1,5}(?:\.\d{2})?)|(\d{1,3}(?:[,\s]\d{3})*(?:\.\d{2}))\s*(USD|CAD|EUR|GBP))/i;
+        const priceOnlyRe = /^(?:CA\$|C\$|US\$|USD|CAD|EUR|GBP|€|£|\$|[\d.,\s/-]|from|list|price|was|save|off|each|mo|month)+$/i;
         const cards = this._queryAllDeep(doc, "article, li, [class*='card'], [class*='product'], [class*='prod'], [class*='item'], [class*='row']");
-        const seen = new Set();
+        const acceptedCards = new Set();
+        const seenTitles = new Set();
+        const seenUrls = new Set();
         const rows = [];
+        const hasAcceptedAncestor = node => {
+          let p = node.parentElement;
+          while (p) {
+            if (acceptedCards.has(p)) {
+              return true;
+            }
+            p = p.parentElement;
+          }
+          return false;
+        };
         for (const el of cards) {
           if (rows.length >= max) {
             break;
           }
-          const fullTxt = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
-          if (fullTxt.length < 10 || fullTxt.length > 600) {
+          if (hasAcceptedAncestor(el)) {
             continue;
           }
-          const heading = el.querySelector("h1, h2, h3, h4, [class*='title']");
-          const link = el.querySelector("a[href]");
-          const title = (heading?.textContent || link?.textContent || "").replace(/\s+/g, " ").trim();
-          if (!title || seen.has(title.toLowerCase())) {
+          const fullTxt = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
+          if (fullTxt.length < 15 || fullTxt.length > 900) {
+            continue;
+          }
+          // Skip wrapper containers that hold multiple distinct product headings
+          const headings = el.querySelectorAll("h1, h2, h3, h4");
+          if (headings.length > 2) {
+            continue;
+          }
+          const heading = el.querySelector("h1, h2, h3, h4, [role='heading'], [class*='title']");
+          const links = Array.from(el.querySelectorAll("a[href]"));
+          const bestLink = links.find(a => {
+            const t = (a.textContent || "").replace(/\s+/g, " ").trim();
+            return t.length >= 6 && !priceOnlyRe.test(t);
+          }) || links[0] || null;
+          let title = (heading?.textContent || bestLink?.textContent || "").replace(/\s+/g, " ").trim();
+          if (!title || title.length < 4 || priceOnlyRe.test(title) || !/[a-zA-Z]{2,}/.test(title)) {
+            continue;
+          }
+          const cleanedUrl = this._cleanUrl(bestLink?.href || doc.location?.href || "");
+          const urlKey = bestLink?.href ? this._canonicalProductKey(bestLink.href) : "";
+          if (seenTitles.has(title.toLowerCase()) || (urlKey && seenUrls.has(urlKey))) {
             continue;
           }
           // Extract visible non-strikethrough price
@@ -1044,17 +1132,22 @@ export class OneAgentChild extends JSWindowActorChild {
           if (!priceInfo) {
             continue;
           }
-          seen.add(title.toLowerCase());
+          acceptedCards.add(el);
+          seenTitles.add(title.toLowerCase());
+          if (urlKey) {
+            seenUrls.add(urlKey);
+          }
           const inStock = !/out\s*of\s*stock|sold\s*out|unavailable/i.test(fullTxt);
           rows.push({
-            title: title.slice(0, 120),
+            index: rows.length + 1,
+            title: title.slice(0, 90),
             ...priceInfo,
             inStock,
-            url: link?.href || doc.location?.href || "",
-            ref: this._getRef(link || el),
+            url: cleanedUrl,
+            ref: this._getRef(bestLink || el),
           });
         }
-        return { ok: true, result: { url: doc.location?.href || "", count: rows.length, rows } };
+        return { ok: true, result: { url: this._cleanUrl(doc.location?.href || ""), count: rows.length, rows } };
       }
       if (cmd === "observe") {
         const elements = this._collectElements(doc, win, args);
@@ -1109,18 +1202,19 @@ export class OneAgentChild extends JSWindowActorChild {
           return { ok: false, error: `Element not actionable: ${check.reason}` };
         }
         const m = this._metrics(el, win);
-        el.focus?.();
-        const utils = win.windowUtils;
-        const btn = args.button === "right" ? 2 : args.button === "middle" ? 1 : 0;
-        const clicks = args.double ? 2 : 1;
-        if (utils && args.trusted !== false) {
+        const x = check.cx ?? m.cx;
+        const y = check.cy ?? m.cy;
+        if (args.trusted !== false) {
           try {
-            utils.sendMouseEvent("mousemove", m.cx, m.cy, 0, 0, 0);
-            for (let c = 1; c <= clicks; c++) {
-              utils.sendMouseEvent("mousedown", m.cx, m.cy, btn, c, 0);
-              utils.sendMouseEvent("mouseup", m.cx, m.cy, btn, c, 0);
-            }
-            return { ok: true, result: m };
+            const res = await this._input.click(x, y, {
+              button: args.button,
+              double: args.double,
+              ctrl: args.ctrl,
+              alt: args.alt,
+              shift: args.shift,
+              meta: args.meta,
+            });
+            return { ok: true, result: { ...m, prevented: res.prevented, trusted: true } };
           } catch (e) {}
         }
         if (typeof el.doCommand === "function") {
@@ -1128,7 +1222,7 @@ export class OneAgentChild extends JSWindowActorChild {
         } else {
           el.click?.();
         }
-        return { ok: true, result: m };
+        return { ok: true, result: { ...m, trusted: false } };
       }
       if (cmd === "hover") {
         const el = this._resolveTarget(doc, win, args.target, false);
@@ -1137,13 +1231,9 @@ export class OneAgentChild extends JSWindowActorChild {
         }
         const m = this._metrics(el, win);
         m.cursor = "pointer";
-        const utils = win.windowUtils;
         try {
-          utils?.sendMouseEvent("mousemove", m.cx, m.cy, 0, 0, 0);
+          await this._input.moveTo(m.cx, m.cy);
         } catch (e) {}
-        for (const t of ["pointerover", "mouseover", "mouseenter"]) {
-          el.dispatchEvent(new win.MouseEvent(t, { bubbles: t !== "mouseenter", view: win, clientX: m.cx, clientY: m.cy }));
-        }
         return { ok: true, result: m };
       }
       if (cmd === "type") {
@@ -1153,67 +1243,56 @@ export class OneAgentChild extends JSWindowActorChild {
         }
         const m = this._metrics(el, win);
         m.cursor = "text";
-        el.focus?.();
         const text = String(args.text ?? "");
-        const nextVal = args.clear === false ? (el.isContentEditable ? el.textContent : el.value || "") + text : text;
-        if (el.isContentEditable) {
-          el.textContent = nextVal;
-        } else {
-          const proto = el.tagName === "TEXTAREA" ? win.HTMLTextAreaElement?.prototype : win.HTMLInputElement?.prototype;
-          const desc = proto ? Object.getOwnPropertyDescriptor(proto, "value") : null;
-          if (desc?.set) {
-            desc.set.call(el, nextVal);
+        const readVal = () => (el.isContentEditable ? el.textContent : el.value || "");
+        try {
+          if (doc.activeElement !== el) {
+            await this._input.click(m.cx, m.cy);
+          }
+          if (args.clear !== false && readVal()) {
+            await this._input.clearFocused();
+          }
+          await this._input.typeText(text, { delayMs: args.delayMs });
+          if (args.submit) {
+            await this._input.pressKey("Enter");
+          }
+          return { ok: true, result: { ...m, value: readVal(), typed: text.length, trusted: true } };
+        } catch (e) {
+          const nextVal = args.clear === false ? readVal() + text : text;
+          if (el.isContentEditable) {
+            el.textContent = nextVal;
           } else {
-            el.value = nextVal;
-          }
-        }
-        el.dispatchEvent(new win.Event("input", { bubbles: true }));
-        el.dispatchEvent(new win.Event("change", { bubbles: true }));
-        if (args.submit) {
-          const utils = win.windowUtils;
-          if (utils) {
-            try {
-              utils.sendKeyEvent("keydown", 13, 0, 0);
-              utils.sendKeyEvent("keypress", 13, 0, 0);
-              utils.sendKeyEvent("keyup", 13, 0, 0);
-            } catch (e) {}
-          }
-          if (el.form) {
-            if (el.form.requestSubmit) {
-              el.form.requestSubmit();
+            const proto = el.tagName === "TEXTAREA" ? win.HTMLTextAreaElement?.prototype : win.HTMLInputElement?.prototype;
+            const desc = proto ? Object.getOwnPropertyDescriptor(proto, "value") : null;
+            if (desc?.set) {
+              desc.set.call(el, nextVal);
             } else {
-              el.form.submit();
+              el.value = nextVal;
             }
           }
+          el.dispatchEvent(new win.Event("input", { bubbles: true }));
+          el.dispatchEvent(new win.Event("change", { bubbles: true }));
+          if (args.submit && el.form) {
+            el.form.requestSubmit ? el.form.requestSubmit() : el.form.submit();
+          }
+          return { ok: true, result: { ...m, value: readVal(), typed: text.length, trusted: false } };
         }
-        return { ok: true, result: m };
       }
       if (cmd === "pressKey") {
-        const utils = win.windowUtils;
         const key = String(args.key || "Enter");
-        const keyMap = { Enter: 13, Escape: 27, Tab: 9, Backspace: 8, ArrowDown: 40, ArrowUp: 38, ArrowLeft: 37, ArrowRight: 39, Space: 32 };
-        const kc = keyMap[key] || (key.length === 1 ? key.toUpperCase().charCodeAt(0) : 0);
-        const cc = key.length === 1 ? key.charCodeAt(0) : 0;
-        let mods = 0;
-        if (args.ctrl) {
-          mods |= 2;
+        const chord = [
+          args.ctrl ? "Control" : "",
+          args.alt ? "Alt" : "",
+          args.shift ? "Shift" : "",
+          args.meta ? "Meta" : "",
+          key,
+        ].filter(Boolean).join("+");
+        try {
+          const res = await this._input.pressChord(chord, { holdMs: args.holdMs });
+          return { ok: true, result: { key, consumed: res.consumed, trusted: true } };
+        } catch (e) {
+          return { ok: false, error: e?.message || String(e) };
         }
-        if (args.alt) {
-          mods |= 1;
-        }
-        if (args.shift) {
-          mods |= 4;
-        }
-        if (args.meta) {
-          mods |= 8;
-        }
-        if (utils) {
-          utils.sendKeyEvent("keydown", kc, cc, mods);
-          utils.sendKeyEvent("keypress", kc, cc, mods);
-          utils.sendKeyEvent("keyup", kc, cc, mods);
-          return { ok: true, result: { key } };
-        }
-        return { ok: false, error: "windowUtils unavailable" };
       }
       if (cmd === "select") {
         const el = this._resolveTarget(doc, win, args.target, false);
@@ -1239,12 +1318,21 @@ export class OneAgentChild extends JSWindowActorChild {
           return { ok: false, error: `Element not found: ${args.target}`, suggestions: this._suggestTargets(doc, win, args.target) };
         }
         const m = this._metrics(el, win);
-        const cur = Boolean(el.checked ?? el.pressed ?? (el.getAttribute?.("aria-checked") === "true"));
+        const readState = () => Boolean(el.checked ?? el.pressed ?? (el.getAttribute?.("aria-checked") === "true"));
+        const cur = readState();
         const want = typeof args.checked === "boolean" ? args.checked : !cur;
         if (cur !== want) {
-          el.click?.();
+          try {
+            const check = await this._checkActionable(doc, win, el);
+            await this._input.click(check.cx ?? m.cx, check.cy ?? m.cy);
+          } catch (e) {
+            el.click?.();
+          }
+          if (readState() !== want) {
+            el.click?.();
+          }
         }
-        return { ok: true, result: { ...m, checked: want } };
+        return { ok: true, result: { ...m, checked: readState() } };
       }
       if (cmd === "scroll") {
         const dir = args.dir;
@@ -1258,21 +1346,33 @@ export class OneAgentChild extends JSWindowActorChild {
         } else if (dir === "bottom") {
           dy = (doc.documentElement?.scrollHeight || 2000) - win.scrollY;
         }
-        if (args.container) {
-          const cel = this._resolveTarget(doc, win, args.container, false);
-          cel?.scrollBy?.({ top: dy, left: 0, behavior: "instant" });
-        } else {
-          win.scrollBy({ top: dy, left: 0, behavior: "instant" });
+        const dx = Number(args.deltaX) || 0;
+        try {
+          if (args.container) {
+            const cel = this._resolveTarget(doc, win, args.container, false);
+            const r = cel?.getBoundingClientRect();
+            if (r) {
+              await this._input.wheel(r.left + r.width / 2, r.top + r.height / 2, dx, dy);
+              return { ok: true, result: { scrollY: Math.round(cel.scrollTop), scrollX: Math.round(cel.scrollLeft), trusted: true } };
+            }
+          }
+          await this._input.wheel(
+            (win.innerWidth || 800) / 2,
+            (win.innerHeight || 600) / 2,
+            dx,
+            dy
+          );
+        } catch (e) {
+          if (args.container) {
+            const cel = this._resolveTarget(doc, win, args.container, false);
+            cel?.scrollBy?.({ top: dy, left: 0, behavior: "instant" });
+          } else {
+            win.scrollBy({ top: dy, left: 0, behavior: "instant" });
+          }
         }
-        return { ok: true, result: { scrollY: Math.round(win.scrollY) } };
+        return { ok: true, result: { scrollY: Math.round(win.scrollY), scrollX: Math.round(win.scrollX) } };
       }
       if (cmd === "blindFill") {
-        const setVal = (el, v) => {
-          const d = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value");
-          d.set.call(el, v);
-          el.dispatchEvent(new win.Event("input", { bubbles: true }));
-          el.dispatchEvent(new win.Event("change", { bubbles: true }));
-        };
         const pw = this._queryAllDeep(doc, "input[type='password']")[0];
         if (!pw) {
           return { ok: false, error: "No password field" };
@@ -1281,173 +1381,263 @@ export class OneAgentChild extends JSWindowActorChild {
           doc,
           "input[type='email'], input[type='text'], input[autocomplete='username'], input:not([type])"
         ).find(i => i.compareDocumentPosition(pw) & 4);
-        if (user && args.username) {
-          setVal(user, args.username);
-        }
-        setVal(pw, args.password);
-        if (args.submit) {
-          if (pw.form?.requestSubmit) {
-            pw.form.requestSubmit();
-          } else {
-            pw.form?.submit();
+        const fill = async (el, v) => {
+          const m = this._metrics(el, win);
+          await this._input.click(m.cx, m.cy);
+          await this._input.clearFocused();
+          await this._input.typeText(String(v ?? ""), { delayMs: 4 });
+        };
+        try {
+          if (user && args.username) {
+            await fill(user, args.username);
           }
+          await fill(pw, args.password);
+          if (args.submit) {
+            await this._input.pressKey("Enter");
+          }
+          return { ok: true, result: { trusted: true } };
+        } catch (e) {
+          const setVal = (el, v) => {
+            const d = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value");
+            d.set.call(el, v);
+            el.dispatchEvent(new win.Event("input", { bubbles: true }));
+            el.dispatchEvent(new win.Event("change", { bubbles: true }));
+          };
+          if (user && args.username) {
+            setVal(user, args.username);
+          }
+          setVal(pw, args.password);
+          if (args.submit) {
+            if (pw.form?.requestSubmit) {
+              pw.form.requestSubmit();
+            } else {
+              pw.form?.submit();
+            }
+          }
+          return { ok: true, result: { trusted: false } };
         }
-        return { ok: true };
       }
       if (cmd === "drag") {
         const ptFor = t => {
           if (t && typeof t === "object" && typeof t.x === "number" && typeof t.y === "number") {
-            return { el: doc.elementFromPoint(t.x, t.y), cx: Math.round(t.x), cy: Math.round(t.y) };
+            return { el: doc.elementFromPoint(t.x, t.y), x: Math.round(t.x), y: Math.round(t.y) };
           }
           const el = this._resolveTarget(doc, win, t, false);
           if (!el) {
             return null;
           }
           const m = this._metrics(el, win);
-          return { el, cx: m.cx, cy: m.cy };
+          return { el, x: m.cx, y: m.cy };
         };
         const a = ptFor(args.from);
         const b = ptFor(args.to);
         if (!a || !b) {
           return { ok: false, error: `Drag ${!a ? "source" : "target"} not found` };
         }
-        const utils = win.windowUtils;
-        const steps = Math.max(4, Math.min(30, Number(args.steps) || 12));
-        const holdMs = Math.max(0, Math.min(400, Number(args.holdMs) || 60));
-        const sleep = ms => new Promise(r => win.setTimeout(r, ms));
         const beforeParent = a.el?.parentElement;
-        if (utils) {
-          try {
-            utils.sendMouseEvent("mousemove", a.cx, a.cy, 0, 0, 0);
-            utils.sendMouseEvent("mousedown", a.cx, a.cy, 0, 1, 0);
-            if (holdMs) {
-              await sleep(holdMs);
+        const opts = { steps: args.steps, holdMs: args.holdMs };
+        let res;
+        try {
+          const html5 =
+            args.html5 === true ||
+            (args.html5 !== false && NativeInput.isHtml5Draggable(a.el));
+          if (html5) {
+            res = await this._input.html5Drag(a, b, opts);
+            if (res.fallback) {
+              res = await this._input.pointerDrag(a, b, opts);
             }
-            for (let i = 1; i <= steps; i++) {
-              const t = i / steps;
-              const eased = t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
-              const x = Math.round(a.cx + (b.cx - a.cx) * eased);
-              const y = Math.round(a.cy + (b.cy - a.cy) * eased);
-              utils.sendMouseEvent("mousemove", x, y, 0, 0, 0);
-              await sleep(12);
-            }
-            utils.sendMouseEvent("mouseup", b.cx, b.cy, 0, 1, 0);
-          } catch (e) {}
-        }
-        // HTML5 DnD fallback if draggable and DOM parent didn't change
-        let html5Used = false;
-        if (a.el && b.el && a.el.parentElement === beforeParent && a.el.draggable) {
-          try {
-            const dt = new win.DataTransfer();
-            a.el.dispatchEvent(new win.DragEvent("dragstart", { bubbles: true, cancelable: true, dataTransfer: dt, clientX: a.cx, clientY: a.cy }));
-            b.el.dispatchEvent(new win.DragEvent("dragenter", { bubbles: true, cancelable: true, dataTransfer: dt, clientX: b.cx, clientY: b.cy }));
-            b.el.dispatchEvent(new win.DragEvent("dragover", { bubbles: true, cancelable: true, dataTransfer: dt, clientX: b.cx, clientY: b.cy }));
-            b.el.dispatchEvent(new win.DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt, clientX: b.cx, clientY: b.cy }));
-            a.el.dispatchEvent(new win.DragEvent("dragend", { bubbles: true, cancelable: true, dataTransfer: dt, clientX: b.cx, clientY: b.cy }));
-            html5Used = true;
-          } catch (e) {}
+          } else {
+            res = await this._input.pointerDrag(a, b, opts);
+          }
+        } catch (e) {
+          return { ok: false, error: e?.message || String(e), from: [a.x, a.y], to: [b.x, b.y] };
         }
         return {
           ok: true,
-          result: { from: [a.cx, a.cy], to: [b.cx, b.cy], html5Fallback: html5Used, moved: a.el?.parentElement !== beforeParent },
+          result: {
+            from: [a.x, a.y],
+            to: [b.x, b.y],
+            html5: Boolean(res.html5),
+            dragStarted: res.dragStarted,
+            dropped: res.dropped,
+            dropAccepted: res.dropAccepted,
+            types: res.types,
+            moved: a.el ? a.el.parentElement !== beforeParent : undefined,
+            trusted: true,
+          },
         };
       }
-      if (cmd === "mouse") {
-        const utils = win.windowUtils;
-        if (!utils) {
-          return { ok: false, error: "windowUtils unavailable" };
-        }
+      if (cmd === "mouse" || cmd === "pointer") {
         const x = Math.round(Number(args.x) || 0);
         const y = Math.round(Number(args.y) || 0);
-        const btn = args.button === "right" ? 2 : args.button === "middle" ? 1 : 0;
-        if (args.op === "move") {
-          utils.sendMouseEvent("mousemove", x, y, 0, 0, 0);
-        } else if (args.op === "down") {
-          utils.sendMouseEvent("mousedown", x, y, btn, 1, 0);
-        } else if (args.op === "up") {
-          utils.sendMouseEvent("mouseup", x, y, btn, 1, 0);
-        } else if (args.op === "click") {
-          const clicks = args.double ? 2 : 1;
-          utils.sendMouseEvent("mousemove", x, y, 0, 0, 0);
-          for (let c = 1; c <= clicks; c++) {
-            utils.sendMouseEvent("mousedown", x, y, btn, c, 0);
-            utils.sendMouseEvent("mouseup", x, y, btn, c, 0);
+        const o = {
+          button: args.button,
+          ctrl: args.ctrl,
+          alt: args.alt,
+          shift: args.shift,
+          meta: args.meta,
+          pressure: args.pressure,
+        };
+        try {
+          if (args.op === "move") {
+            await this._input.moveTo(x, y, { steps: args.steps, pressure: args.pressure });
+          } else if (args.op === "down") {
+            await this._input.down(x, y, o);
+          } else if (args.op === "up") {
+            await this._input.up(x, y, o);
+          } else if (args.op === "click") {
+            await this._input.click(x, y, { ...o, double: args.double });
+          } else if (args.op === "wheel") {
+            await this._input.wheel(x, y, Number(args.deltaX) || 0, Number(args.deltaY) || 300);
+          } else {
+            return { ok: false, error: `Unknown pointer op: ${args.op}` };
           }
-        } else if (args.op === "wheel") {
-          win.scrollBy({ top: Number(args.deltaY) || 300, left: Number(args.deltaX) || 0, behavior: "instant" });
+        } catch (e) {
+          return { ok: false, error: e?.message || String(e) };
         }
-        return { ok: true, result: { op: args.op, x, y } };
+        return { ok: true, result: { op: args.op, x, y, trusted: true } };
       }
       if (cmd === "typeChars") {
-        const utils = win.windowUtils;
         const text = String(args.text ?? "");
         const el = args.target ? this._resolveTarget(doc, win, args.target, true) : doc.activeElement;
-        if (el) {
-          el.focus?.();
+        if (!el || (el === doc.body && args.target)) {
+          return {
+            ok: false,
+            error: `Input not found: ${args.target || "(no focused element)"}`,
+            suggestions: args.target ? this._suggestTargets(doc, win, args.target) : undefined,
+          };
         }
-        const delayMs = Math.max(0, Math.min(80, Number(args.delayMs) || 8));
-        const sleep = ms => new Promise(r => win.setTimeout(r, ms));
-        if (args.clear && el && !el.isContentEditable && "value" in el) {
-          el.value = "";
-          el.dispatchEvent(new win.Event("input", { bubbles: true }));
-        }
-        for (const ch of text) {
-          const kc = ch.toUpperCase().charCodeAt(0);
-          const cc = ch.charCodeAt(0);
-          if (utils) {
-            try {
-              utils.sendKeyEvent("keydown", kc, cc, 0);
-              utils.sendKeyEvent("keypress", kc, cc, 0);
-              utils.sendKeyEvent("keyup", kc, cc, 0);
-            } catch (e) {}
+        if (args.target) {
+          const check = await this._checkActionable(doc, win, el);
+          if (!check.ok && args.force !== true) {
+            return { ok: false, error: `Input not actionable: ${check.reason}` };
           }
-          if (el) {
-            if (el.isContentEditable) {
-              el.textContent = (el.textContent || "") + ch;
-            } else if ("value" in el) {
-              const proto = el.tagName === "TEXTAREA" ? win.HTMLTextAreaElement?.prototype : win.HTMLInputElement?.prototype;
-              const desc = proto ? Object.getOwnPropertyDescriptor(proto, "value") : null;
-              const next = (el.value || "") + ch;
-              if (desc?.set) {
-                desc.set.call(el, next);
-              } else {
-                el.value = next;
-              }
+        }
+        const readVal = () => (el.isContentEditable ? el.textContent : el.value || "");
+        const setNativeVal = next => {
+          if (el.isContentEditable) {
+            el.textContent = next;
+          } else {
+            const proto = el.tagName === "TEXTAREA" ? win.HTMLTextAreaElement?.prototype : win.HTMLInputElement?.prototype;
+            const desc = proto ? Object.getOwnPropertyDescriptor(proto, "value") : null;
+            if (desc?.set) {
+              desc.set.call(el, next);
+            } else {
+              el.value = next;
             }
-            el.dispatchEvent(new win.Event("input", { bubbles: true }));
           }
-          if (delayMs) {
-            await sleep(delayMs);
-          }
-        }
-        if (el) {
+          el.dispatchEvent(new win.InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
           el.dispatchEvent(new win.Event("change", { bubbles: true }));
-        }
-        if (args.submit) {
-          this._sendChord(win, "Enter");
-          if (el?.form) {
-            el.form.requestSubmit ? el.form.requestSubmit() : el.form.submit();
+        };
+        const submitForm = () => {
+          if (!args.submit) {
+            return;
           }
+          if (el.form?.requestSubmit) {
+            el.form.requestSubmit();
+          } else if (el.form?.submit) {
+            el.form.submit();
+          }
+        };
+        const beforeVal = readVal();
+        let trusted = true;
+        try {
+          if (el !== doc.activeElement) {
+            const m = this._metrics(el, win);
+            await this._input.click(m.cx, m.cy);
+            if (doc.activeElement !== el) {
+              el.focus?.({ preventScroll: true });
+            }
+          }
+          if (args.clear && readVal()) {
+            await this._input.clearFocused();
+            if (readVal()) {
+              setNativeVal("");
+            }
+          }
+          await this._input.typeText(text, { delayMs: args.delayMs });
+          const afterVal = readVal();
+          // Verify typing actually landed (background tabs can drop TIP keys if OS window lacks focus)
+          if (text.length > 0 && afterVal === beforeVal) {
+            const expected = (args.clear ? "" : beforeVal) + text;
+            setNativeVal(expected);
+            trusted = false;
+          }
+          if (args.submit) {
+            let submitted = false;
+            const onSub = () => {
+              submitted = true;
+            };
+            if (el.form) {
+              el.form.addEventListener("submit", onSub, { once: true, capture: true });
+            }
+            try {
+              if (trusted) {
+                await this._input.pressKey("Enter");
+              }
+              if (!submitted && el.form && (!trusted || !win.document.hasFocus())) {
+                submitForm();
+              }
+            } finally {
+              el.form?.removeEventListener("submit", onSub, { capture: true });
+            }
+          }
+          return { ok: true, result: { typed: text.length, value: readVal(), trusted } };
+        } catch (e) {
+          if (!el.isContentEditable && "value" in el) {
+            const next = (args.clear ? "" : el.value || "") + text;
+            setNativeVal(next);
+            submitForm();
+            return { ok: true, result: { typed: text.length, value: readVal(), trusted: false } };
+          }
+          return { ok: false, error: e?.message || String(e) };
         }
-        return { ok: true, result: { typed: text.length } };
       }
       if (cmd === "pressChord") {
-        const ok = this._sendChord(win, args.chord);
-        return ok ? { ok: true, result: { chord: args.chord } } : { ok: false, error: "windowUtils unavailable" };
+        try {
+          const res = await this._input.pressChord(args.chord, { holdMs: args.holdMs });
+          return { ok: true, result: { chord: args.chord, consumed: res.consumed, trusted: true } };
+        } catch (e) {
+          return { ok: false, error: e?.message || String(e) };
+        }
       }
       if (cmd === "slider") {
         const el = this._resolveTarget(doc, win, args.target, false);
         if (!el || el.type !== "range") {
           return { ok: false, error: `Range input not found: ${args.target}` };
         }
-        const desc = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value");
-        desc.set.call(el, String(args.value));
-        el.dispatchEvent(new win.Event("input", { bubbles: true }));
-        el.dispatchEvent(new win.Event("change", { bubbles: true }));
-        return { ok: true, result: { value: el.value } };
+        const m = this._metrics(el, win);
+        const r = el.getBoundingClientRect();
+        const min = parseFloat(el.min || "0") || 0;
+        const max = parseFloat(el.max || "100") || 100;
+        const step = parseFloat(el.step || "1") || 1;
+        const want = Number(args.value);
+        const clamp01 = v => Math.max(0, Math.min(1, v));
+        const pad = Math.min(12, r.width / 6);
+        const track = Math.max(1, r.width - 2 * pad);
+        const fracFor = v => clamp01((v - min) / (max - min || 1));
+        const xFor = v => Math.round(r.left + pad + fracFor(v) * track);
+        try {
+          await this._input.pointerDrag(
+            { x: xFor(parseFloat(el.value)), y: m.cy },
+            { x: xFor(want), y: m.cy },
+            { steps: 16, holdMs: 60 }
+          );
+        } catch (e) {}
+        const got = parseFloat(el.value);
+        if (Math.abs(got - want) > step / 2 + 0.0001) {
+          const desc = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, "value");
+          desc.set.call(el, String(want));
+          el.dispatchEvent(new win.Event("input", { bubbles: true }));
+          el.dispatchEvent(new win.Event("change", { bubbles: true }));
+        }
+        return { ok: true, result: { value: el.value, trusted: Math.abs(got - want) <= step / 2 + 0.0001 } };
       }
       if (cmd === "eval") {
-        const sb = Cu.Sandbox([win], { sandboxPrototype: win, wantXrays: false });
+        const sb = Cu.Sandbox(win.document.nodePrincipal, {
+          sandboxPrototype: Cu.waiveXrays(win),
+          wantXrays: false,
+        });
         const val = await Cu.evalInSandbox(`(async () => { ${args.code}\n })()`, sb);
         let safeVal = null;
         try {

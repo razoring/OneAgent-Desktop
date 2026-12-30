@@ -2375,6 +2375,7 @@ pref("browser.oneagent.runtime.maxReturnChars", 2000);
 pref("browser.oneagent.runtime.taintRule", true);
 pref("browser.oneagent.search.speculative", true);
 pref("browser.oneagent.trust.level", "ask");
+pref("browser.oneagent.input.humanize", true);
 pref("browser.oneagent.trace.enabled", true);
 pref("browser.oneagent.fs.allowedRoots", "[]");
 pref("browser.appbar.warnOnClose", true);

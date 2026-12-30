@@ -822,21 +822,48 @@ export class DesktopMode {
 
   static _recordSource(win, res) {
     const r = res?.result;
-    if (!r?.fullText) {
+    if (!r) {
       return;
     }
     const list = (this._getState(win).chat.sources ||= []);
-    const entry = { url: r.url, title: r.title, text: r.fullText };
-    const i = list.findIndex(x => x.url === r.url);
-    if (i >= 0) {
-      list[i] = entry;
-    } else {
-      list.push(entry);
+    const upsert = (url, title, text) => {
+      if (!url || !text) {
+        return;
+      }
+      const cleanUrl = String(url).split("#")[0];
+      const i = list.findIndex(x => x.url === cleanUrl);
+      if (i >= 0) {
+        if (text.length >= list[i].text.length) {
+          list[i] = { url: cleanUrl, title: title || list[i].title, text };
+        }
+      } else {
+        list.push({ url: cleanUrl, title: title || "", text });
+      }
+      if (list.length > 24) {
+        list.shift();
+      }
+    };
+    if (r.fullText) {
+      upsert(r.url, r.title, r.fullText);
+      delete r.fullText;
+      return;
     }
-    if (list.length > 24) {
-      list.shift();
+    // Also record structured perception outputs so inline citations verify against them
+    if (Array.isArray(r.rows) && r.rows.length) {
+      const joined = r.rows
+        .map(row => [row.title, row.rawPrice || row.price, row.currency, row.text].filter(Boolean).join(" "))
+        .filter(Boolean)
+        .join("\n");
+      if (joined) {
+        upsert(r.url || this._getAgentBrowser(win)?.currentURI?.spec, r.title, joined);
+      }
+    } else if (Array.isArray(r.hits) && r.hits.length) {
+      upsert(r.url || this._getAgentBrowser(win)?.currentURI?.spec, r.title, r.hits.map(h => h.text).join("\n"));
+    } else if (typeof r.snapshot === "string" && r.snapshot.length > 20) {
+      upsert(r.url, r.title, r.snapshot);
+    } else if (typeof r.text === "string" && r.text.length > 20 && r.url) {
+      upsert(r.url, r.title, r.text);
     }
-    delete r.fullText;
   }
 
   /**
@@ -894,10 +921,14 @@ export class DesktopMode {
   static _resolveStructuredCitations(text, sources, userQuery = "") {
     let body = String(text || "").replace(/\\\$/g, "$");
     const citeMap = new Map();
-    const citeBlockRe = /```citations[^\n]*\n([\s\S]*?)(?:```|$)/gi;
-    body = body.replace(citeBlockRe, (_, jsonStr) => {
+    const citeBlockRe = /```citations\b([\s\S]*?)(?:```|$)/gi;
+    body = body.replace(citeBlockRe, (_, rest) => {
       try {
-        const parsed = JSON.parse(jsonStr.trim());
+        const jsonMatch = rest.match(/([\[{][\s\S]*[\]}])/);
+        if (!jsonMatch) {
+          return "";
+        }
+        const parsed = JSON.parse(jsonMatch[1].trim());
         const entries = Array.isArray(parsed)
           ? parsed.map(x => [x.id, x])
           : Object.entries(parsed || {});
@@ -1007,29 +1038,14 @@ export class DesktopMode {
 
     const inferHintUrl = ctxText => {
       const low = String(ctxText || "").toLowerCase();
-      const exactDomains = [
-        "amazon.ca", "amazon.com", "newegg.ca", "newegg.com",
-        "canadacomputers.com", "bestbuy.ca", "bestbuy.com", "memoryexpress.com",
-      ];
-      for (const d of exactDomains) {
-        if (low.includes(d)) {
-          return `https://www.${d}/`;
-        }
-      }
-      const brandHosts = [
-        ["canada computers", "canadacomputers.com"],
-        ["canadacomputers", "canadacomputers.com"],
-        ["memory express", "memoryexpress.com"],
-        ["best buy", "bestbuy.ca"],
-        ["bestbuy", "bestbuy.ca"],
-        ["amazon", "amazon.ca"],
-        ["newegg", "newegg.ca"],
-      ];
-      for (const [b, host] of brandHosts) {
-        if (low.includes(b)) {
-          const matching = (sources || []).find(s => s.url.toLowerCase().includes(b.replace(/\s+/g, "")));
-          return matching ? matching.url.split("#")[0] : `https://www.${host}/`;
-        }
+      for (const s of sources || []) {
+        try {
+          const host = new URL(s.url).hostname.toLowerCase().replace(/^www\./, "");
+          const stem = host.split(".")[0];
+          if (host && (low.includes(host) || (stem.length >= 4 && low.includes(stem)))) {
+            return s.url.split("#")[0];
+          }
+        } catch (e) {}
       }
       return "";
     };
@@ -1051,12 +1067,36 @@ export class DesktopMode {
       return `[${cleanSpan}](${resolved.url}#:~:text=${enc})`;
     };
 
+    const normDup = s => String(s || "").replace(/\*\*|__|[*_~`]/g, "").replace(/\s+/g, " ").trim().toLowerCase();
+
     let hadStructured = false;
-    // 1. Paired tags: [[c1]]phrase[[/c1]]
+    // 1. Paired tags: [[c1]]phrase[[/c1]] (collapse immediate duplicate e.g. "**CAD 1,207.74** [[c1]]CAD 1,207.74[[/c1]]")
     if (/\[\[(c\d+)\]\][\s\S]*?\[\[\/\1\]\]/.test(body)) {
       hadStructured = true;
-      body = body.replace(/\[\[(c\d+)\]\]([\s\S]*?)\[\[\/\1\]\]/g, (_, id, span) => buildLink(id, span));
+      body = body.replace(/(?:(\*\*[^*\n]+\*\*|__[^_\n]+__)\s+)?\[\[(c\d+)\]\]([\s\S]*?)\[\[\/\2\]\]/g, (full, boldPrev, id, span) => {
+        const linked = buildLink(id, span);
+        if (boldPrev) {
+          if (normDup(boldPrev) && normDup(boldPrev) === normDup(span)) {
+            return `**${linked}**`;
+          }
+          return `${boldPrev} ${linked}`;
+        }
+        return linked;
+      });
     }
+    // Collapse plain repeated phrase immediately before a generated link: "CAD 1,207.74 [CAD 1,207.74](url)"
+    body = body.replace(/([^\n[\]()]+?)\s+\[([^\]]+)\]\(([^)\s]+)\)/g, (full, before, anchor, href) => {
+      const aNorm = normDup(anchor);
+      if (aNorm.length >= 3 && normDup(before).endsWith(aNorm)) {
+        const cutIdx = before.length - anchor.length;
+        const prevChar = cutIdx > 0 ? before[cutIdx - 1] : "";
+        if (cutIdx >= 0 && (!prevChar || /[\s([,:;*_-]/.test(prevChar))) {
+          const trimmed = before.slice(0, cutIdx).replace(/\s+$/, "");
+          return `${trimmed ? `${trimmed} ` : ""}[${anchor}](${href})`;
+        }
+      }
+      return full;
+    });
     // 2. Point-marker tags: "... clause or price [[c1]]" (when model omits closing [[/c1]], or omits entry from citations JSON)
     if (/\[\[(c\d+)\]\]/.test(body)) {
       hadStructured = true;
@@ -1134,21 +1174,30 @@ export class DesktopMode {
           }
           let outSent = sent;
           const sentLow = sent.toLowerCase();
-          const exactDomains = ["amazon.ca", "amazon.com", "newegg.ca", "newegg.com", "bestbuy.ca", "bestbuy.com", "canadacomputers.com"].filter(
-            d => sentLow.includes(d)
-          );
-          const sentBrands = ["amazon", "bestbuy", "best buy", "newegg", "canada computers", "canadacomputers", "wikipedia", "walmart", "memory express"]
-            .filter(b => sentLow.includes(b))
-            .map(b => b.replace(/\s+/g, ""));
-          const domainScore = url => {
-            const uLow = String(url || "").toLowerCase();
-            if (exactDomains.length) {
-              return exactDomains.some(d => uLow.includes(d)) ? 14 : -10;
+          const urlHostInfo = url => {
+            try {
+              const h = new URL(url).hostname.toLowerCase().replace(/^www\./, "");
+              return { host: h, stem: h.split(".")[0] };
+            } catch (e) {
+              return { host: "", stem: "" };
             }
-            if (!sentBrands.length) {
+          };
+          const mentionedAnyHost = sources.some(s => {
+            const { host, stem } = urlHostInfo(s.url);
+            return (host && sentLow.includes(host)) || (stem.length >= 4 && sentLow.includes(stem));
+          });
+          const domainScore = url => {
+            if (!mentionedAnyHost) {
               return 0;
             }
-            return sentBrands.some(b => uLow.includes(b)) ? 10 : -6;
+            const { host, stem } = urlHostInfo(url);
+            if (host && sentLow.includes(host)) {
+              return 14;
+            }
+            if (stem.length >= 4 && sentLow.includes(stem)) {
+              return 10;
+            }
+            return -6;
           };
           for (let pass = 0; pass < 2 && links < 8; pass++) {
             // Tokenize preserving exact character offsets in outSent so replacements never hit inside existing links
@@ -1759,7 +1808,8 @@ export class DesktopMode {
         const info = {
           url: b.currentURI?.spec || fullUrl,
           title: t.label || obs.result?.title || "",
-          text: obs.ok ? obs.result.text : "",
+          text: obs.ok ? (obs.result.text || "").slice(0, 600) : "",
+          elements: obs.ok ? (obs.result.elements || []).slice(0, 15).map(e => this._compactElement(e)) : [],
         };
         logs.push({ action: `browser.navigate(${JSON.stringify(fullUrl)})`, ok: true, url: info.url });
         return info;
@@ -2181,7 +2231,7 @@ export class DesktopMode {
       attachedFiles,
     });
     const inputAPI = Input.createPageInput({
-      sendContent: (cmd, args) => this._sendContentCommand(win, cmd, args, 8000),
+      sendContent: (cmd, args) => this._sendContentCommand(win, cmd, args, 30000),
       log: e => logs.push(e),
       reportStep,
       resolveSecret: txt =>
@@ -2305,9 +2355,17 @@ export class DesktopMode {
         ...(changed ? { activeTab: snapshot.activeTab, tabs: snapshot.tabs } : { unchanged: true }),
       };
     } catch (err) {
+      let msg = err?.message || String(err);
+      if (/page\.[a-zA-Z0-9_]+\s+is not a function/i.test(msg)) {
+        msg += " — Valid page methods: snapshot, grep, read, outline, query, products, text, click, type, drag, mouse, pointer, keyboard, slider, select, check, hover, pressKey, scroll, waitFor, screenshot, cite, highlight, eval.";
+      } else if (/grep\(\.\.\.\)\.all is not a function/i.test(msg)) {
+        msg += " — page.grep() returns { url, count, hits } (await it directly; no .all()).";
+      } else if (/locator is not a function/i.test(msg)) {
+        msg += " — Use page.query(sel) or page.grep(pat) instead of Playwright locator().";
+      }
       return {
         ok: false,
-        error: err?.message || String(err),
+        error: msg,
         actions: logs,
       };
     } finally {

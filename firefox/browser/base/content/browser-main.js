@@ -395,8 +395,12 @@
         return container;
       }
 
-      function renderInlineRich(text, chipMap) {
+      function renderInlineRich(text, chipMap, depth = 0) {
         const frag = document.createDocumentFragment();
+        if (depth > 3) {
+          frag.append(String(text || ""));
+          return frag;
+        }
         text = String(text || "").replace(/\\\$/g, "$");
         const tokenRe = /(\[\[chip:([^\]]+)\]\]|\*\*([^*\n]+)\*\*|__([^_\n]+)__|~~([^~\n]+)~~|\+\+([^+\n]+)\+\+|`([^`\n]+)`|\[([^\]]+)\]\(([^()\s]+(?:\([^()\s]*\)[^()\s]*)*)\)|\\\((.+?)\\\)|\$(?!\s|\d)([^$\n]*?\S)\$(?!\d)|\*([^*\n]+)\*)/g;
         let last = 0;
@@ -413,15 +417,15 @@
             frag.append(createChipElement(c.iconSrc, c.name, c.tooltip));
           } else if (m[3] !== undefined || m[4] !== undefined) {
             const el = document.createElement("strong");
-            el.textContent = m[3] ?? m[4];
+            el.append(renderInlineRich(m[3] ?? m[4], chipMap, depth + 1));
             frag.append(el);
           } else if (m[5] !== undefined) {
             const el = document.createElement("s");
-            el.textContent = m[5];
+            el.append(renderInlineRich(m[5], chipMap, depth + 1));
             frag.append(el);
           } else if (m[6] !== undefined) {
             const el = document.createElement("u");
-            el.textContent = m[6];
+            el.append(renderInlineRich(m[6], chipMap, depth + 1));
             frag.append(el);
           } else if (m[7] !== undefined) {
             const el = document.createElement("code");
@@ -431,21 +435,21 @@
             const anchorText = m[8];
             const href = m[9];
             const a = document.createElement("a");
-            a.textContent = anchorText;
+            a.append(renderInlineRich(anchorText, chipMap, depth + 1));
             a.href = href;
             a.className = "oneagent-source-link";
             a.title = href;
             a.addEventListener("click", e => {
               e.preventDefault();
               e.stopPropagation();
-              window.DesktopMode?.openSourceLink?.(window, href, anchorText);
+              window.DesktopMode?.openSourceLink?.(window, href, a.textContent);
             });
             frag.append(a);
           } else if (m[10] !== undefined || m[11] !== undefined) {
             frag.append(renderLatex(m[10] ?? m[11], false));
           } else if (m[12] !== undefined) {
             const el = document.createElement("em");
-            el.textContent = m[12];
+            el.append(renderInlineRich(m[12], chipMap, depth + 1));
             frag.append(el);
           }
           last = m.index + m[0].length;

@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>OneAgent Native Input Fixture</title>
+<style>
+  body { font-family: sans-serif; margin: 16px; }
+  #log { font-family: monospace; }
+  .cols { display: flex; gap: 24px; margin-top: 16px; }
+  .col { width: 160px; min-height: 120px; border: 2px dashed #888; padding: 8px; }
+  .card { width: 120px; height: 40px; background: #4a90d9; color: #fff;
+          display: flex; align-items: center; justify-content: center;
+          margin-bottom: 8px; user-select: none; }
+  #drag-src { width: 120px; height: 40px; background: #d94a4a; color: #fff;
+              display: flex; align-items: center; justify-content: center; }
+  #drop-target { width: 160px; height: 80px; border: 2px solid #333; margin-top: 12px;
+                 display: flex; align-items: center; justify-content: center; }
+  #scroller { height: 120px; width: 300px; overflow: auto; border: 1px solid #999; margin-top: 12px; }
+  #scroller .tall { height: 1600px; background: linear-gradient(#eee, #ccc); }
+  #paint { width: 300px; height: 80px; border: 1px solid #999; margin-top: 12px; display: block; }
+  .hit { width: 160px; height: 40px; background: #eee; border: 1px solid #333;
+         display: flex; align-items: center; justify-content: center; margin-top: 12px; }
+</style>
+</head>
+<body>
+<div id="log"></div>
+<div class="hit" id="b1">click me</div>
+<div class="hit" id="dbl">double click</div>
+<div class="hit" id="ctx">right click</div>
+<input id="i1" value="" placeholder="i1" />
+<input id="i2" value="existing" placeholder="i2" />
+<form id="f1"><input id="q" value="" placeholder="q" /></form>
+<div class="cols">
+  <div class="col" id="col1"><div class="card" id="card">card</div></div>
+  <div class="col" id="col2"></div>
+</div>
+<div id="drag-src" draggable="true">drag src</div>
+<div id="drop-target">drop here</div>
+<div id="scroller"><div class="tall"></div></div>
+<canvas id="paint" width="300" height="80"></canvas>
+<input type="range" id="rng" min="0" max="100" step="5" value="20" />
+<script>
+  window.events = [];
+  window.state = {
+    clicks: 0, dblclicks: 0, contexts: 0, submitted: 0,
+    drops: 0, dropData: null, keydowns: 0, inputs: 0, wheels: 0,
+    paintedStrokes: 0, dragStarts: 0, dragEnds: 0, inputEvents: 0,
+    untrustedSeen: 0,
+  };
+  const log = (type, ev) => {
+    window.events.push({
+      type,
+      trusted: !!ev.isTrusted,
+      button: ev.button,
+      buttons: ev.buttons,
+      key: ev.key,
+      code: ev.code,
+      keyCode: ev.keyCode,
+      ctrlKey: ev.ctrlKey,
+      shiftKey: ev.shiftKey,
+      clientX: ev.clientX,
+      clientY: ev.clientY,
+    });
+    if (!ev.isTrusted) {
+      window.state.untrustedSeen++;
+    }
+  };
+  for (const t of [
+    "pointerdown", "pointermove", "pointerup", "pointerover",
+    "mousedown", "mousemove", "mouseup", "click", "dblclick", "contextmenu",
+    "dragstart", "dragend", "dragenter", "dragover", "drop",
+    "keydown", "keypress", "keyup", "wheel", "input", "change",
+  ]) {
+    document.addEventListener(t, ev => log(t, ev), { capture: true, passive: true });
+  }
+  document.getElementById("b1").addEventListener("click", ev => {
+    if (ev.isTrusted) { window.state.clicks++; }
+  });
+  document.getElementById("dbl").addEventListener("dblclick", ev => {
+    if (ev.isTrusted) { window.state.dblclicks++; }
+  });
+  document.getElementById("ctx").addEventListener("contextmenu", ev => {
+    if (ev.isTrusted) { window.state.contexts++; ev.preventDefault(); }
+  });
+  document.getElementById("f1").addEventListener("submit", ev => {
+    ev.preventDefault();
+    if (ev.isTrusted) { window.state.submitted++; }
+  });
+  document.getElementById("i1").addEventListener("keydown", ev => {
+    if (ev.isTrusted) { window.state.keydowns++; }
+  });
+  document.getElementById("i1").addEventListener("input", ev => {
+    if (ev.isTrusted) { window.state.inputs++; }
+  });
+  document.getElementById("rng").addEventListener("input", ev => {
+    if (ev.isTrusted) { window.state.inputEvents++; }
+  });
+  window.addEventListener("wheel", ev => {
+    if (ev.isTrusted) { window.state.wheels++; }
+  }, { passive: true });
+
+  const card = document.getElementById("card");
+  const col1 = document.getElementById("col1");
+  const col2 = document.getElementById("col2");
+  let dragFrom = null;
+  card.addEventListener("pointerdown", ev => {
+    if (ev.isTrusted) { dragFrom = { x: ev.clientX, y: ev.clientY }; }
+  });
+  document.addEventListener("pointerup", ev => {
+    if (!ev.isTrusted || !dragFrom) { return; }
+    if (Math.hypot(ev.clientX - dragFrom.x, ev.clientY - dragFrom.y) > 30) {
+      col2.appendChild(card);
+    }
+    dragFrom = null;
+  });
+
+  const src = document.getElementById("drag-src");
+  src.addEventListener("dragstart", ev => {
+    if (!ev.isTrusted) { return; }
+    window.state.dragStarts++;
+    ev.dataTransfer.setData("text/plain", "hello-drag");
+    ev.dataTransfer.effectAllowed = "move";
+  });
+  src.addEventListener("dragend", () => { window.state.dragEnds++; });
+  const target = document.getElementById("drop-target");
+  target.addEventListener("dragover", ev => { ev.preventDefault(); });
+  target.addEventListener("drop", ev => {
+    ev.preventDefault();
+    window.state.drops++;
+    window.state.dropTrusted = !!ev.isTrusted;
+    window.state.dropData = ev.dataTransfer
+      ? ev.dataTransfer.getData("text/plain")
+      : null;
+  });
+
+  const canvas = document.getElementById("paint");
+  const cctx = canvas.getContext("2d");
+  let painting = false;
+  canvas.addEventListener("pointerdown", ev => {
+    if (ev.isTrusted) { painting = true; window.state.paintedStrokes++; }
+  });
+  canvas.addEventListener("pointerup", () => { painting = false; });
+  canvas.addEventListener("pointermove", ev => {
+    if (painting && ev.isTrusted) {
+      cctx.fillStyle = "#000";
+      cctx.fillRect(ev.offsetX, ev.offsetY, 2, 2);
+      window.state.paintPixels = (window.state.paintPixels || 0) + 1;
+    }
+  });
+</script>
+</body>
+</html>

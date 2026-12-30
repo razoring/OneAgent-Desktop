@@ -67,6 +67,8 @@ export class AgentLoop {
     let forceReplan = false;
     let lastFailSig = "";
     let failCount = 0;
+    let consecutiveErrors = 0;
+    const recentSigs = [];
     let finishNudged = false;
     let speculativePromise = null;
 
@@ -254,10 +256,16 @@ export class AgentLoop {
         break;
       }
 
-      // Loop detector: identical block 3x in a row
+      // Loop detector: repeated identical OR alternating (A<->B) blocks in last 6 rounds
       const sig = actionBlock.code.replace(/\s+/g, " ");
+      recentSigs.push(sig);
+      if (recentSigs.length > 6) {
+        recentSigs.shift();
+      }
       state.chat.sigs = [...(state.chat.sigs || []).slice(-2), sig];
-      const stuck = state.chat.sigs.length === 3 && state.chat.sigs.every(x => x === sig);
+      const exactStuck = state.chat.sigs.length === 3 && state.chat.sigs.every(x => x === sig);
+      const repeatsInWindow = recentSigs.filter(x => x === sig).length;
+      const stuck = exactStuck || repeatsInWindow >= 3;
 
       turn.browserUsed = true;
       turn.browserRunning = true;
@@ -292,18 +300,24 @@ export class AgentLoop {
         abortController.signal
       );
 
-      // Detect repeated failure -> trigger replan with think next round
-      if (!execResult.ok) {
+      // Surface swallowed sub-action failures (e.g. page.click/type returning {error})
+      const actionErrors = (execResult.actions || []).filter(a => a && a.ok === false);
+      const roundFailed = !execResult.ok || actionErrors.length > 0;
+
+      // Detect repeated or alternating failures -> trigger replan with think next round
+      if (roundFailed) {
+        consecutiveErrors++;
         if (lastFailSig === sig) {
           failCount++;
         } else {
           lastFailSig = sig;
           failCount = 1;
         }
-        if (failCount >= 2) {
+        if (failCount >= 2 || consecutiveErrors >= 2 || repeatsInWindow >= 2) {
           forceReplan = true;
         }
       } else {
+        consecutiveErrors = 0;
         lastFailSig = "";
         failCount = 0;
       }
@@ -312,16 +326,29 @@ export class AgentLoop {
       const obsPayload = {
         ok: execResult.ok,
         ...(execResult.error ? { error: execResult.error } : {}),
+        ...(actionErrors.length ? { actionErrors } : {}),
         ...(execResult.ok ? { value: cappedReturn } : {}),
         ...(execResult.effect ? { effect: execResult.effect } : {}),
         ...(execResult.plan ? { plan: execResult.plan } : {}),
-        ...(execResult.unchanged ? { unchanged: true } : execResult.activeTab ? { activeTab: { url: execResult.activeTab.url, title: execResult.activeTab.title } } : {}),
+        ...(execResult.unchanged
+          ? { unchanged: true }
+          : execResult.activeTab
+            ? {
+                activeTab: {
+                  url: execResult.activeTab.url,
+                  title: execResult.activeTab.title,
+                  ...(execResult.activeTab.elements?.length
+                    ? { elements: execResult.activeTab.elements.slice(0, 12) }
+                    : {}),
+                },
+              }
+            : {}),
       };
 
       const summary = summarizeRound(round, actionBlock.code, execResult);
       roundSummaries.push(summary);
       lastSummary = summary;
-      traceRounds.push({ round, code: actionBlock.code, ok: execResult.ok, effect: execResult.effect, ms: Date.now() - roundT0 });
+      traceRounds.push({ round, code: actionBlock.code, ok: execResult.ok, effect: execResult.effect, actionErrors: actionErrors.length || undefined, ms: Date.now() - roundT0 });
 
       stepRecord.output = JSON.stringify(obsPayload, null, 2);
       turn.browserRunning = false;
@@ -335,10 +362,12 @@ export class AgentLoop {
       });
       const imgs = (state.chat.pendingImages || []).splice(0);
       const warn = stuck
-        ? "\nWARNING: Repeated identical code 3 times; change approach or report the blocker."
-        : failCount >= 2
-          ? "\nWARNING: Same action failed twice; rethink strategy."
-          : "";
+        ? "\nWARNING: Repeated or oscillating code detected; stop retrying it, use page.snapshot()/page.screenshot(), or report the blocker."
+        : consecutiveErrors >= 4
+          ? "\nWARNING: 4 consecutive failing rounds. Check valid API methods (page.snapshot, page.grep, page.products, page.query, page.text, page.click, page.type, page.screenshot) or explain the blocker."
+          : failCount >= 2 || consecutiveErrors >= 2
+            ? "\nWARNING: Recent actions failed; rethink strategy using the exact error message."
+            : "";
       state.chat.messages.push({
         role: "user",
         ...(imgs.length ? { images: imgs } : {}),

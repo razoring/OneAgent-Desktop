@@ -9,6 +9,7 @@ JAR_MANIFESTS += ["jar.mn"]
 
 MOZ_SRC_FILES += [
     "actors/OneAgentChild.sys.mjs",
+    "actors/OneAgentInput.sys.mjs",
     "actors/OneAgentParent.sys.mjs",
     "core/LLMTransport.sys.mjs",
     "core/Prompt.sys.mjs",

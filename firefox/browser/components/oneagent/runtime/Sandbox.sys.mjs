@@ -67,7 +67,14 @@ export function matchModel(title, query) {
 
 /** Host-side numeric comparator so small models never mis-rank numbers. */
 export function compareRows(rows, { by = "price", dir = "asc" } = {}) {
-  const arr = Array.isArray(rows) ? [...rows] : [];
+  let src = rows;
+  if (!Array.isArray(src) && Array.isArray(src?.rows)) {
+    src = src.rows;
+  }
+  if (!Array.isArray(src)) {
+    throw new Error("compare(rows) expects an array (did you forget 'await' on page.products() or pass a Promise's .rows?)");
+  }
+  const arr = [...src];
   const sign = dir === "desc" ? -1 : 1;
   arr.sort((a, b) => {
     const va = typeof a?.[by] === "number" ? a[by] : parseFloat(String(a?.[by] ?? "").replace(/[^\d.-]/g, ""));
@@ -86,7 +93,7 @@ export function compareRows(rows, { by = "price", dir = "asc" } = {}) {
   return arr;
 }
 
-/** Cap serialized return value to protect LLM context window. */
+/** Cap serialized return value to protect LLM context window without breaking JSON. */
 export function capReturn(value, maxChars) {
   const limit = maxChars || Services.prefs.getIntPref("browser.oneagent.runtime.maxReturnChars", 2000);
   const scrubbed = TraceLogger.scrub(value);
@@ -98,6 +105,47 @@ export function capReturn(value, maxChars) {
   }
   if (json.length <= limit) {
     return scrubbed;
+  }
+  // Truncate arrays by whole items so the model always sees valid structured objects.
+  if (Array.isArray(scrubbed)) {
+    const out = [];
+    for (const item of scrubbed) {
+      out.push(item);
+      if (JSON.stringify(out).length > limit - 160) {
+        out.pop();
+        break;
+      }
+    }
+    return {
+      truncated: true,
+      shown: out.length,
+      total: scrubbed.length,
+      items: out,
+      hint: `Showing ${out.length}/${scrubbed.length} complete items. Use page.grep("term"), page.query(sel), or slice the array in JS.`,
+    };
+  }
+  if (scrubbed && typeof scrubbed === "object") {
+    for (const k of ["rows", "hits", "results", "marks", "elements", "links", "passages"]) {
+      if (Array.isArray(scrubbed[k]) && scrubbed[k].length > 1) {
+        const total = scrubbed[k].length;
+        const copy = { ...scrubbed, [k]: [], truncated: true, shown: 0, total };
+        const kept = [];
+        for (const item of scrubbed[k]) {
+          kept.push(item);
+          copy[k] = kept;
+          copy.shown = kept.length;
+          copy.hint = `Showing ${kept.length}/${total} ${k}. Slice in JS or use page.grep("term")/page.query(sel).`;
+          if (JSON.stringify(copy).length > limit) {
+            kept.pop();
+            copy[k] = kept;
+            copy.shown = kept.length;
+            copy.hint = `Showing ${kept.length}/${total} ${k}. Slice in JS or use page.grep("term")/page.query(sel).`;
+            break;
+          }
+        }
+        return copy;
+      }
+    }
   }
   const extra = json.length - limit;
   return {
