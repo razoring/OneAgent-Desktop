@@ -12,25 +12,74 @@ function formatWorkingMemory(userText, state, lastSummary) {
   const planLine = plan.length
     ? plan.map((x, i) => `${x.done ? "[x]" : "[ ]"}${i} ${x.text}`).join(" | ")
     : "(none)";
-  const keys = Object.keys(state.chat.$state || {});
+  const stObj = state.chat.$state || {};
+  const keys = Object.keys(stObj);
+  let statePreview = "(empty)";
+  if (keys.length) {
+    try {
+      const raw = JSON.stringify(stObj);
+      statePreview = raw.length <= 500 ? raw : `${raw.slice(0, 497)}...`;
+    } catch (e) {
+      statePreview = keys.join(", ");
+    }
+  }
   return [
     `TASK: ${userText}`,
     `PLAN: ${planLine}`,
-    `STATE: ${keys.length ? keys.join(", ") : "(empty)"}`,
+    `STATE: ${statePreview}`,
     lastSummary ? `LAST: ${lastSummary}` : "",
   ]
     .filter(Boolean)
     .join("\n");
 }
 
+function extractDigestFromValue(val) {
+  if (!val || typeof val !== "object") {
+    return typeof val === "string" ? val.replace(/\s+/g, " ").slice(0, 120) : "";
+  }
+  if (Array.isArray(val.rows) && val.rows.length) {
+    return val.rows
+      .slice(0, 3)
+      .map(r => `${(r.title || r.text || "").slice(0, 38)}${r.rawPrice ? `=${r.rawPrice}` : r.price ? `=${r.price}` : ""}`)
+      .join(" ; ");
+  }
+  if (Array.isArray(val.hits) && val.hits.length) {
+    return val.hits
+      .slice(0, 2)
+      .map(h => `${h.price ? `[${h.price}] ` : ""}${(h.text || "").slice(0, 55)}`)
+      .join(" ; ");
+  }
+  if (Array.isArray(val.results) && val.results.length) {
+    return val.results
+      .slice(0, 2)
+      .map(r => `${(r.title || "").slice(0, 24)}: ${(r.text || "").slice(0, 50)}`)
+      .join(" ; ");
+  }
+  const textBody = val.view || val.lead || val.viewportText || val.text || "";
+  if (typeof textBody === "string" && textBody) {
+    const prices = Array.from(textBody.matchAll(/(?:CA\$|C\$|US\$|CAD|USD|€|£|\$)\s*\d{1,3}(?:,\d{3})*(?:\.\d{2})?/g))
+      .slice(0, 3)
+      .map(m => m[0].trim());
+    const head = textBody.replace(/\s+/g, " ").slice(0, 90);
+    return prices.length ? `${head} [prices: ${prices.join(", ")}]` : head;
+  }
+  return "";
+}
+
 function summarizeRound(round, code, execResult) {
   const firstAction = execResult.actions?.[0]?.action || code.replace(/\s+/g, " ").slice(0, 50);
   const status = execResult.ok ? "ok" : `err:${(execResult.error || "").slice(0, 60)}`;
-  const eff = execResult.effect ? ` ${JSON.stringify(execResult.effect)}` : "";
-  return `R${round}: ${firstAction} -> ${status}${eff}`;
+  const url = execResult.returnValue?.url || execResult.activeTab?.url || execResult.effect?.urlChanged || "";
+  let hostTag = "";
+  try {
+    hostTag = url ? ` [${new URL(url).hostname.replace(/^www\./, "")}]` : "";
+  } catch (e) {}
+  const digest = execResult.ok ? extractDigestFromValue(execResult.returnValue) : "";
+  const digestPart = digest ? ` :: ${digest.slice(0, 170)}` : "";
+  return `R${round}${hostTag}: ${firstAction} -> ${status}${digestPart}`;
 }
 
-/** Collapse old <obs> blocks into one-line summaries, keeping only last 2 verbatim. */
+/** Collapse old <obs> blocks into one-line summaries with preserved findings, keeping last 3 verbatim. */
 function compactObservations(msgs, startIdx, summaries) {
   const obsIndices = [];
   for (let i = startIdx ?? 0; i < msgs.length; i++) {
@@ -41,7 +90,7 @@ function compactObservations(msgs, startIdx, summaries) {
   for (const i of obsIndices.slice(0, -1)) {
     delete msgs[i].images;
   }
-  const older = obsIndices.slice(0, -2);
+  const older = obsIndices.slice(0, -3);
   older.forEach((msgIdx, k) => {
     const sum = summaries[k] || "previous step completed";
     msgs[msgIdx].content = `<obs summary="true">${sum}</obs>`;
@@ -103,7 +152,8 @@ export class AgentLoop {
       const shouldThink = (round === 1 || forceReplan) && !forceFinal;
       forceReplan = false;
 
-      const wmHeader = round > 1 ? `\n[WORKING MEMORY]\n${formatWorkingMemory(promptText, state, lastSummary)}\n` : "";
+      const hasPriorState = Object.keys(state.chat.$state || {}).length > 0 || (state.chat.plan || []).length > 0;
+      const wmHeader = round > 1 || hasPriorState ? `\n[WORKING MEMORY]\n${formatWorkingMemory(promptText, state, lastSummary)}\n` : "";
       const reqMessages = [
         { role: "system", content: staticSystem + wmHeader },
         ...state.chat.messages,

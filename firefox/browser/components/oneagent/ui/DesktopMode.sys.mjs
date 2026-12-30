@@ -833,7 +833,9 @@ export class DesktopMode {
     if (!r) {
       return;
     }
-    const list = (this._getState(win).chat.sources ||= []);
+    const state = this._getState(win);
+    const list = (state.chat.sources ||= []);
+    state.chat.pageIndex ||= new PageIndex();
     const upsert = (url, title, text) => {
       if (!url || !text) {
         return;
@@ -843,9 +845,11 @@ export class DesktopMode {
       if (i >= 0) {
         if (text.length >= list[i].text.length) {
           list[i] = { url: cleanUrl, title: title || list[i].title, text };
+          state.chat.pageIndex.indexPage({ url: cleanUrl, title: title || list[i].title, text });
         }
       } else {
         list.push({ url: cleanUrl, title: title || "", text });
+        state.chat.pageIndex.indexPage({ url: cleanUrl, title: title || "", text });
       }
       if (list.length > 24) {
         list.shift();
@@ -853,13 +857,12 @@ export class DesktopMode {
     };
     if (r.fullText) {
       upsert(r.url, r.title, r.fullText);
-      delete r.fullText;
       return;
     }
-    // Also record structured perception outputs so inline citations verify against them
+    // Also record structured perception outputs so inline citations & RAG verify against them
     if (Array.isArray(r.rows) && r.rows.length) {
       const joined = r.rows
-        .map(row => [row.title, row.rawPrice || row.price, row.currency, row.text].filter(Boolean).join(" "))
+        .map(row => [row.title, row.rawPrice || row.price, row.currency, row.url, row.text].filter(Boolean).join(" "))
         .filter(Boolean)
         .join("\n");
       if (joined) {
@@ -954,6 +957,19 @@ export class DesktopMode {
 
     const extractVerbatimFromSource = (srcText, candidate) => {
       const raw = String(srcText || "");
+      const cand = String(candidate || "").trim();
+      if (!raw || !cand) {
+        return null;
+      }
+      // Fast exact/boundary match for short numeric/currency/code values (e.g. "$89.59", "42%", "2026")
+      if (/\d/.test(cand) && cand.length >= 3 && cand.length <= 32) {
+        const escaped = cand.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\s+/g, "\\s+");
+        const numRe = new RegExp(`(?<![\\p{L}\\p{N}])${escaped}(?![\\p{L}\\p{N}])`, "iu");
+        const nm = raw.match(numRe);
+        if (nm) {
+          return nm[0].replace(/\s+/g, " ").trim();
+        }
+      }
       let sAlnum = "";
       const pos = [];
       for (let i = 0; i < raw.length; i++) {
@@ -964,7 +980,7 @@ export class DesktopMode {
       }
       const tryNeedle = str => {
         const n = String(str || "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
-        if (n.length < 6) {
+        if (n.length < (/\d/.test(n) ? 3 : 6)) {
           return null;
         }
         const idx = sAlnum.indexOf(n);
@@ -1101,7 +1117,7 @@ export class DesktopMode {
       }
       return full;
     });
-    // 2. Point-marker tags: "... clause or price [[c1]]" (never split across [] or corrupt brackets)
+    // 2. Point-marker tags: "... clause or value [[c1]]" (prefer linking the exact quoted span inside clause)
     if (/\[\[(c\d+)\]\]/.test(body)) {
       hadStructured = true;
       body = body.replace(/([^\n]+?)\s*\[\[(c\d+)\]\]/g, (full, before, id) => {
@@ -1111,6 +1127,17 @@ export class DesktopMode {
         // Skip wrapping if clause contains unbalanced or markdown brackets/code
         if (/[\[\]]/.test(clause)) {
           return `${head}${clause}`;
+        }
+        const entryQuote = citeMap.get(id)?.quote || "";
+        if (entryQuote && entryQuote.length >= 2) {
+          const qIdx = clause.toLowerCase().indexOf(entryQuote.toLowerCase());
+          if (qIdx !== -1) {
+            const matchedSpan = clause.slice(qIdx, qIdx + entryQuote.length);
+            const linked = buildLink(id, matchedSpan, clause);
+            if (linked !== matchedSpan) {
+              return `${head}${clause.slice(0, qIdx)}${linked}${clause.slice(qIdx + entryQuote.length)}`;
+            }
+          }
         }
         const prefixMatch = clause.match(/^(\s*(?:[-*]|\d+\.)?\s*(?:\*\*[^*]+\*\*:?\s*)?)(.+)$/);
         if (prefixMatch && prefixMatch[2].trim().length >= 3) {
@@ -1261,14 +1288,19 @@ export class DesktopMode {
                       if (trimmedLen >= 2) {
                         let sc = 0;
                         let contentToks = 0;
+                        let nonQueryToks = 0;
                         for (let k = sStart; k < sEnd; k++) {
                           sc += tokWeight(sn[k], origSw[k]);
                           if (!STOP.has(sn[k])) {
                             contentToks++;
+                            if (!qWords.has(sn[k])) {
+                              nonQueryToks++;
+                            }
                           }
                         }
                         const totalSc = sc + dBonus;
-                        if (contentToks >= 2 && sc >= 4.0 && totalSc > best.score) {
+                        // Avoid citing echoed question phrases (require mostly novel factual tokens)
+                        if (contentToks >= 2 && nonQueryToks > contentToks / 2 && sc >= 4.0 && totalSc > best.score) {
                           best = { score: totalSc, len: trimmedLen, si: sStart, sj: jStart, jLen: trimmedLen, s: srcItem };
                         }
                       }
@@ -1590,7 +1622,13 @@ export class DesktopMode {
       observe: async () => {
         reportStep("Scanning active page elements…", "scan");
         const res = await this._sendContentCommand(win, "observe");
-        const out = res.ok ? res.result : { error: res.error };
+        let out;
+        if (res.ok) {
+          const { fullText: _omitted, ...clean } = res.result;
+          out = clean;
+        } else {
+          out = { error: res.error };
+        }
         logs.push({
           action: "page.observe",
           ok: Boolean(res.ok),
@@ -1599,13 +1637,15 @@ export class DesktopMode {
         });
         return out;
       },
-      read: async brief => {
+      read: async optsOrBrief => {
         state.chat.readSomething = true;
+        const brief = typeof optsOrBrief === "string" ? optsOrBrief : optsOrBrief?.brief;
         reportStep(brief || `Reading "${this._getAgentTab(win)?.label || "active tab"}"…`, "read");
         const res = await this._sendContentCommand(win, "observe");
         let out;
         if (res.ok) {
           const full = res.result.fullText || res.result.text || "";
+          const view = res.result.text || full.slice(0, 1600);
           state.chat.pageIndex ||= new PageIndex();
           const source = state.chat.pageIndex.indexPage({
             url: res.result.url,
@@ -1616,9 +1656,13 @@ export class DesktopMode {
             url: res.result.url,
             title: res.result.title,
             source,
-            lead: full.slice(0, 1200),
+            scrollY: res.result.scrollY,
+            scrollMax: res.result.scrollMax,
+            view: view.slice(0, 1600),
             totalLen: full.length,
-            ...(full.length > 1200 ? { hint: "use page.grep(term), rag.search(q), or page.text({offset,len}) for more" } : {}),
+            ...(full.length > 1600
+              ? { hint: "Whole page indexed in RAG. Use page.grep('keyword') to find exact items/prices anywhere on page, page.products() for product cards, or rag.search('query') across visited pages." }
+              : {}),
           };
         } else {
           out = { error: res.error };
@@ -1632,6 +1676,7 @@ export class DesktopMode {
         return res.ok ? res.result : { error: res.error };
       },
       grep: async (pattern, opts = {}) => {
+        state.chat.readSomething = true;
         const res = await this._sendContentCommand(win, "grep", { pattern, ...opts });
         logs.push({ action: `page.grep(${JSON.stringify(pattern)})`, ok: Boolean(res.ok), count: res.result?.count || 0 });
         return res.ok ? res.result : { error: res.error };
@@ -1647,6 +1692,7 @@ export class DesktopMode {
         return res.ok ? res.result : { error: res.error };
       },
       products: async (opts = {}) => {
+        state.chat.readSomething = true;
         const res = await this._sendContentCommand(win, "products", opts);
         logs.push({ action: "page.products", ok: Boolean(res.ok), count: res.result?.count || 0 });
         return res.ok ? res.result : { error: res.error };
@@ -1750,7 +1796,13 @@ export class DesktopMode {
         const res = await this._sendContentCommand(win, "scroll", { dir });
         state.chromeDirty = true;
         logs.push({ action: `page.scroll(${JSON.stringify(dir)})`, ok: Boolean(res.ok) });
-        return res.ok ? res.result : { error: res.error };
+        if (!res.ok) {
+          return { error: res.error };
+        }
+        return {
+          ...res.result,
+          elements: (res.result.elements || []).map(e => this._compactElement(e)),
+        };
       },
       hover: async (target, brief) => {
         reportStep(brief || `Hovering ${String(target)}…`, "hover");
@@ -2470,6 +2522,9 @@ export class DesktopMode {
     state.chat.title = "New chat";
     state.chat.messages = [];
     state.chat.turns = [];
+    state.chat.sources = [];
+    state.chat.$state = {};
+    state.chat.pageIndex = null;
     const doc = win.document;
     const titleEl = doc.getElementById("desktop-chat-title");
     const histEl = doc.getElementById("desktop-active-chat-item");
@@ -3110,7 +3165,7 @@ export class DesktopMode {
     state.chat.readSomething = false;
     state.chat.taskApproved = false;
     state.chat.secretHandles?.clear();
-    state.chat.sources = [];
+    state.chat.sources ||= [];
     state.chat.unreadCandidates = [];
     state.chat.storeNudged = false;
     state.chat.coverageNudged = false;

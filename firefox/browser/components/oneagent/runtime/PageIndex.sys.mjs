@@ -9,10 +9,29 @@ const MAX_TOTAL_BYTES = 4 * 1024 * 1024;
 const STOP_WORDS = new Set(["the", "a", "an", "of", "to", "in", "for", "on", "with", "at", "by", "from", "is", "are", "was", "were", "be", "this", "that", "and", "or", "it", "as"]);
 
 function tokenize(text) {
-  return String(text || "")
+  const raw = String(text || "")
     .toLowerCase()
+    .replace(/(\d),(\d{3}\b)/g, "$1$2")
     .split(/[^a-z0-9$.]+/)
     .filter(t => t.length >= 2 && !STOP_WORDS.has(t));
+  const out = [];
+  for (const t of raw) {
+    out.push(t);
+    if (t.startsWith("$") && t.length > 2) {
+      const bare = t.slice(1);
+      out.push(bare);
+      const intPart = bare.split(".")[0];
+      if (intPart.length >= 2) {
+        out.push(intPart);
+      }
+    } else if (/^\d+\.\d{2}$/.test(t)) {
+      const intPart = t.split(".")[0];
+      if (intPart.length >= 2) {
+        out.push(intPart);
+      }
+    }
+  }
+  return out;
 }
 
 function chunkText(text, chunkSize = 480) {
@@ -20,7 +39,7 @@ function chunkText(text, chunkSize = 480) {
   if (!clean) {
     return [];
   }
-  const paras = clean.split(/\n{2,}|(?<=[.!?])\s+(?=[A-Z0-9])/);
+  const paras = clean.split(/\n+|(?<=[.!?])\s+(?=[A-Z0-9])/);
   const chunks = [];
   let buf = "";
   for (const p of paras) {
@@ -199,6 +218,8 @@ export class PageIndex {
     }
     const k1 = 1.5;
     const b = 0.75;
+    const wantsPrice = /\b(price|prices|cost|cheapest|lowest|cad|usd|deal|buy)\b|\$/i.test(query);
+    const priceChunkRe = /(?:CA\$|C\$|US\$|CAD|USD|€|£|\$)\s*\d/;
     const bm25Scores = allChunks.map((x, idx) => {
       let score = 0;
       for (const t of qTokens) {
@@ -209,6 +230,9 @@ export class PageIndex {
         const n = df.get(t) || 0;
         const idf = Math.log(1 + (N - n + 0.5) / (n + 0.5));
         score += idf * ((f * (k1 + 1)) / (f + k1 * (1 - b + (b * (x.chunk.len || 1)) / avgDl)));
+      }
+      if (score > 0 && wantsPrice && priceChunkRe.test(x.chunk.text)) {
+        score *= 1.35;
       }
       return { idx, score };
     });
