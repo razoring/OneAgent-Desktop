@@ -644,6 +644,14 @@ export class DesktopMode {
     el.appendChild(brief);
   }
 
+  static _isDisposableTab(tab) {
+    if (!tab || tab.closing || tab.pinned) {
+      return false;
+    }
+    const spec = (tab.linkedBrowser?.currentURI?.spec || "").toLowerCase();
+    return !spec || spec === "about:blank" || spec === "about:newtab" || spec === "about:home";
+  }
+
   static _getAgentTab(win) {
     const state = this._getState(win);
     const t = state.agentTab;
@@ -1029,10 +1037,6 @@ export class DesktopMode {
           return { url: s.url.split("#")[0], quote: verbatim };
         }
       }
-      const readExact = sources.find(s => normUrl(s.url) === hintNorm);
-      if (readExact) {
-        return { url: readExact.url.split("#")[0], quote: quote || phrase };
-      }
       return null;
     };
 
@@ -1097,16 +1101,22 @@ export class DesktopMode {
       }
       return full;
     });
-    // 2. Point-marker tags: "... clause or price [[c1]]" (when model omits closing [[/c1]], or omits entry from citations JSON)
+    // 2. Point-marker tags: "... clause or price [[c1]]" (never split across [] or corrupt brackets)
     if (/\[\[(c\d+)\]\]/.test(body)) {
       hadStructured = true;
-      body = body.replace(/([^\n[\]]+?)\s*\[\[(c\d+)\]\]/g, (full, before, id) => {
-        // Keep leading list/bold label outside the link (e.g. "1. **Newegg.com:** Card: $1,019.99")
-        const prefixMatch = before.match(/^(\s*(?:[-*]|\d+\.)?\s*(?:\*\*[^*]+\*\*:?\s*)?)(.+)$/);
-        if (prefixMatch && prefixMatch[2].trim().length >= 3) {
-          return `${prefixMatch[1]}${buildLink(id, prefixMatch[2], prefixMatch[1])}`;
+      body = body.replace(/([^\n]+?)\s*\[\[(c\d+)\]\]/g, (full, before, id) => {
+        const lastBoundary = Math.max(before.lastIndexOf(". "), before.lastIndexOf("! "), before.lastIndexOf("? "));
+        const head = lastBoundary >= 0 ? before.slice(0, lastBoundary + 2) : "";
+        const clause = lastBoundary >= 0 ? before.slice(lastBoundary + 2) : before;
+        // Skip wrapping if clause contains unbalanced or markdown brackets/code
+        if (/[\[\]]/.test(clause)) {
+          return `${head}${clause}`;
         }
-        return buildLink(id, before);
+        const prefixMatch = clause.match(/^(\s*(?:[-*]|\d+\.)?\s*(?:\*\*[^*]+\*\*:?\s*)?)(.+)$/);
+        if (prefixMatch && prefixMatch[2].trim().length >= 3) {
+          return `${head}${prefixMatch[1]}${buildLink(id, prefixMatch[2], prefixMatch[1])}`;
+        }
+        return `${head}${buildLink(id, clause)}`;
       });
     }
     body = body.replace(/\[\[\/?c\d+\]\]/g, "").replace(/\[{1,2}\/?c\d*\]{0,2}/g, "");
@@ -1462,6 +1472,18 @@ export class DesktopMode {
         textExcerpt: (page.text || "").slice(0, 1200),
         elements: (page.elements || []).slice(0, 30).map(e => this._compactElement(e)),
       },
+      ...(this._getState(win).lastAgentTab &&
+        !this._getState(win).lastAgentTab.closing &&
+        this._getState(win).lastAgentTab.parentNode &&
+        this._getState(win).lastAgentTab !== agentTab
+        ? {
+            lastAgentTab: {
+              i: Array.from(gBrowser?.tabs || []).indexOf(this._getState(win).lastAgentTab),
+              url: (this._getState(win).lastAgentTab.linkedBrowser?.currentURI?.spec || "").slice(0, 140),
+              title: (this._getState(win).lastAgentTab.label || "").slice(0, 70),
+            },
+          }
+        : {}),
       tabs,
       ui: {
         sidebarOpen: Boolean(win.SidebarController?.isOpen),
@@ -1781,17 +1803,39 @@ export class DesktopMode {
         );
         let t = this._getAgentTab(win);
         let fresh = false;
-        if (
-          !inPlace &&
-          t === win.gBrowser.selectedTab &&
-          !state.mentionedTabs?.has(t) &&
-          !state.ownsAgentTab
-        ) {
-          // Do not hijack the user's tab: work in our own background tab.
-          t = win.gBrowser.addTrustedTab(fullUrl, { inBackground: true });
+        const canReuseCurrent =
+          inPlace ||
+          this._isDisposableTab(t) ||
+          (state.ownsAgentTab && t && !t.closing && !t.pinned);
+        if (!canReuseCurrent) {
+          const prev = state.lastAgentTab;
+          const canReuseLast =
+            state.ownsLastTab &&
+            prev &&
+            !prev.closing &&
+            prev.parentNode &&
+            !prev.pinned &&
+            !state.mentionedTabs?.has(t);
+          if (canReuseLast) {
+            t = prev;
+            state.agentTab = prev;
+            state.ownsAgentTab = true;
+          } else {
+            // Do not hijack a user tab that may hold state: open our own background tab.
+            t = win.gBrowser.addTrustedTab(fullUrl, { inBackground: true });
+            state.agentTab = t;
+            state.ownsAgentTab = true;
+            state.lastAgentTab = t;
+            state.ownsLastTab = true;
+            fresh = true;
+          }
+        } else if (t) {
           state.agentTab = t;
-          state.ownsAgentTab = true;
-          fresh = true;
+          state.lastAgentTab = t;
+          if (this._isDisposableTab(t)) {
+            state.ownsAgentTab = true;
+            state.ownsLastTab = true;
+          }
         }
         const b = t?.linkedBrowser;
         if (!b) {
@@ -2420,6 +2464,9 @@ export class DesktopMode {
   static resetChat(win) {
     this.stopAgent(win);
     const state = this._getState(win);
+    state.agentTab = null;
+    state.lastAgentTab = null;
+    state.ownsLastTab = false;
     state.chat.title = "New chat";
     state.chat.messages = [];
     state.chat.turns = [];
@@ -3037,9 +3084,24 @@ export class DesktopMode {
 
     const abortController = new win.AbortController();
     state.mentionedTabs = matchedTabs;
-    state.agentTab = matchedTabs.size
-      ? matchedTabs.values().next().value
-      : win.gBrowser?.selectedTab || null;
+    const selTab = win.gBrowser?.selectedTab || null;
+    const lastAlive =
+      state.ownsLastTab &&
+      state.lastAgentTab &&
+      !state.lastAgentTab.closing &&
+      state.lastAgentTab.parentNode
+        ? state.lastAgentTab
+        : null;
+    if (matchedTabs.size) {
+      state.agentTab = matchedTabs.values().next().value;
+      state.ownsAgentTab = false;
+    } else if (lastAlive && this._isDisposableTab(selTab)) {
+      state.agentTab = lastAlive;
+      state.ownsAgentTab = true;
+    } else {
+      state.agentTab = selTab;
+      state.ownsAgentTab = Boolean(lastAlive && selTab === lastAlive);
+    }
     state.chat.running = true;
     state.chat.abortController = abortController;
     state.chat.plan = [];
@@ -3055,7 +3117,6 @@ export class DesktopMode {
     state.chat.rankNudged = false;
     state.chat.pendingImages = [];
     state.chat.currentChips = chips;
-    state.ownsAgentTab = false;
     this._syncRunningStateUI(win);
 
     // Task lifecycle: Started / Review / Expires (default 5m TTL, extend only on progress).

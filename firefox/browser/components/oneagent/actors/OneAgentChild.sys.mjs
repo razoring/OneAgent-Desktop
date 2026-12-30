@@ -276,7 +276,14 @@ export class OneAgentChild extends JSWindowActorChild {
       (visible ? inView : offView).push(item);
     }
 
-    return [...inView, ...offView].slice(0, maxCount);
+    const ordered = [...inView, ...offView];
+    // Float interactive elements inside an active modal/overlay to the front
+    const modalPrio = item => {
+      const el = this._refToEl.get(item.ref);
+      return el && this._isInOverlay(doc, win, el) ? 1 : 0;
+    };
+    ordered.sort((a, b) => modalPrio(b) - modalPrio(a));
+    return ordered.slice(0, maxCount);
   }
 
   _resolveTarget(doc, win, target, preferInput = false) {
@@ -680,6 +687,82 @@ export class OneAgentChild extends JSWindowActorChild {
     }
   }
 
+  _isInOverlay(doc, win, el) {
+    let cur = el;
+    while (cur && cur !== doc.body && cur !== doc.documentElement) {
+      if (
+        cur.tagName === "DIALOG" ||
+        cur.getAttribute?.("role") === "dialog" ||
+        cur.getAttribute?.("aria-modal") === "true"
+      ) {
+        return true;
+      }
+      const st = win.getComputedStyle(cur);
+      if ((st.position === "fixed" || st.position === "absolute") && Number(st.zIndex) >= 10) {
+        const r = cur.getBoundingClientRect();
+        if (r.width >= 180 && r.height >= 80) {
+          return true;
+        }
+      }
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  _isOccluded(doc, win, el, r) {
+    const vw = win.innerWidth || 1280;
+    const vh = win.innerHeight || 800;
+    const cx = Math.max(1, Math.min(vw - 1, r.left + r.width / 2));
+    const cy = Math.max(1, Math.min(vh - 1, r.top + r.height / 2));
+    const hit = doc.elementFromPoint(cx, cy);
+    return Boolean(hit && hit !== el && !el.contains(hit) && !hit.contains(el));
+  }
+
+  _describeBlockerControls(doc, win, hit) {
+    // Walk up to the enclosing overlay/modal container generically
+    let container = hit;
+    let cur = hit;
+    for (let i = 0; i < 6 && cur && cur !== doc.body && cur !== doc.documentElement; i++) {
+      const st = win.getComputedStyle(cur);
+      if (
+        cur.tagName === "DIALOG" ||
+        cur.getAttribute?.("role") === "dialog" ||
+        cur.getAttribute?.("aria-modal") === "true" ||
+        (cur.id && /modal|dialog|overlay|popup|interstitial|banner|consent/i.test(cur.id)) ||
+        (typeof cur.className === "string" && /modal|dialog|overlay|popup|interstitial|consent/i.test(cur.className)) ||
+        ((st.position === "fixed" || st.position === "absolute") && Number(st.zIndex) >= 10)
+      ) {
+        container = cur;
+        break;
+      }
+      if (cur.querySelectorAll(INTERACTIVE_SELECTOR).length >= 2) {
+        container = cur;
+      }
+      cur = cur.parentElement;
+    }
+    // Check sibling dialog container if hit is a dimmed backdrop div
+    let controls = this._queryAllDeep(container, INTERACTIVE_SELECTOR);
+    if (!controls.length && container.parentElement) {
+      controls = this._queryAllDeep(container.parentElement, INTERACTIVE_SELECTOR);
+    }
+    const out = [];
+    for (const c of controls) {
+      if (out.length >= 6) {
+        break;
+      }
+      const st = win.getComputedStyle(c);
+      if (st.display === "none" || st.visibility === "hidden" || parseFloat(st.opacity) === 0) {
+        continue;
+      }
+      const r = c.getBoundingClientRect();
+      if (r.width < 4 || r.height < 4 || this._isOccluded(doc, win, c, r)) {
+        continue;
+      }
+      out.push(`${this._getRef(c)} ${c.tagName.toLowerCase()} "${this._label(c).slice(0, 40)}"`);
+    }
+    return out;
+  }
+
   _annotateSom(doc, win) {
     this._clearSom(doc);
     const allItems = this._collectElements(doc, win, { scope: "viewport" });
@@ -687,13 +770,16 @@ export class OneAgentChild extends JSWindowActorChild {
     if (!root || !allItems.length) {
       return [];
     }
-    // Prioritize main/content/form elements over header/nav/footer clutter
+    // Prioritize foreground overlay/modal controls, then main content, over header/nav clutter
     const prio = item => {
       const el = this._refToEl.get(item.ref);
       if (!el) {
         return 0;
       }
-      if (el.closest("main, [role='main'], article, form, dialog, [role='dialog']")) {
+      if (this._isInOverlay(doc, win, el)) {
+        return 4;
+      }
+      if (el.closest("main, [role='main'], article, form")) {
         return 3;
       }
       if (el.closest("header, nav, footer, [role='navigation'], [role='banner']")) {
@@ -714,6 +800,10 @@ export class OneAgentChild extends JSWindowActorChild {
       }
       const r = el.getBoundingClientRect();
       if (r.width < 6 || r.height < 6) {
+        continue;
+      }
+      // Skip elements covered by a foreground modal/overlay so SoM only marks actionable controls
+      if (this._isOccluded(doc, win, el, r)) {
         continue;
       }
       // Skip duplicate marks that sit virtually on top of an already marked element
@@ -832,9 +922,14 @@ export class OneAgentChild extends JSWindowActorChild {
     if (hit && hit !== el && !el.contains(hit) && !hit.contains(el)) {
       const blocker = hit.closest?.("button, a, [role='dialog'], dialog") || hit;
       const bRef = blocker.matches?.(INTERACTIVE_SELECTOR) ? this._getRef(blocker) : blocker.id || blocker.tagName.toLowerCase();
+      const blockerControls = this._describeBlockerControls(doc, win, hit);
+      const hint = blockerControls.length
+        ? `. Clickable controls inside blocker: ${blockerControls.join(", ")}`
+        : "";
       return {
         ok: false,
-        reason: `Covered by ${bRef} "${this._label(blocker).slice(0, 40)}"`,
+        reason: `Covered by ${bRef} "${this._label(blocker).slice(0, 40)}"${hint}`,
+        blockerControls,
       };
     }
     return { ok: true, cx: Math.round(cx), cy: Math.round(cy) };
@@ -1501,9 +1596,13 @@ export class OneAgentChild extends JSWindowActorChild {
         const text = String(args.text ?? "");
         const el = args.target ? this._resolveTarget(doc, win, args.target, true) : doc.activeElement;
         if (!el || (el === doc.body && args.target)) {
+          const swapped = args.target && text ? this._resolveTarget(doc, win, text, true) : null;
+          const swapHint = swapped && swapped !== doc.body
+            ? ` Did you swap arguments? "${text}" matches ${this._getRef(swapped)} — usage: page.type(target, text).`
+            : "";
           return {
             ok: false,
-            error: `Input not found: ${args.target || "(no focused element)"}`,
+            error: `Input not found: ${args.target || "(no focused element)"}${swapHint}`,
             suggestions: args.target ? this._suggestTargets(doc, win, args.target) : undefined,
           };
         }

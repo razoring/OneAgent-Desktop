@@ -83,7 +83,14 @@ export class AgentLoop {
     state.chat.messages.push({
       role: "user",
       content: `${promptText}${chipContext}\n<obs>\n${JSON.stringify({
-        activeTab: { url: initialSnapshot.activeTab?.url, title: initialSnapshot.activeTab?.title },
+        activeTab: {
+          url: initialSnapshot.activeTab?.url,
+          title: initialSnapshot.activeTab?.title,
+          ...(initialSnapshot.activeTab?.elements?.length
+            ? { elements: initialSnapshot.activeTab.elements.slice(0, 12) }
+            : {}),
+        },
+        ...(initialSnapshot.lastAgentTab ? { lastAgentTab: initialSnapshot.lastAgentTab } : {}),
         tabCount: initialSnapshot.tabs?.length || 0,
       })}\n</obs>`,
     });
