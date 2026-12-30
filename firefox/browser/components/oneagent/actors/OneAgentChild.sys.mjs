@@ -164,6 +164,14 @@ export class OneAgentChild extends JSWindowActorChild {
     }
   }
 
+  _isVisiblePriceAria(el) {
+    const raw = el?.textContent || "";
+    if (!raw || raw.length > 40) {
+      return false;
+    }
+    return /(?:CA\$|C\$|US\$|USD|CAD|EUR|GBP|€|£|\$)\s*\d|\d{1,3}(?:[,\s]\d{3})*\.\d{2}\b/i.test(raw);
+  }
+
   _spacedText(root) {
     if (!root) {
       return "";
@@ -184,7 +192,11 @@ export class OneAgentChild extends JSWindowActorChild {
         return;
       }
       const tag = node.tagName.toLowerCase();
-      if (["script", "style", "noscript", "svg", "template"].includes(tag) || node.hidden || node.getAttribute?.("aria-hidden") === "true") {
+      if (
+        ["script", "style", "noscript", "svg", "template"].includes(tag) ||
+        node.hidden ||
+        (node.getAttribute?.("aria-hidden") === "true" && !this._isVisiblePriceAria(node))
+      ) {
         return;
       }
       for (const ch of node.childNodes) {
@@ -255,7 +267,12 @@ export class OneAgentChild extends JSWindowActorChild {
         return;
       }
       const tag = el.tagName.toLowerCase();
-      if (["script", "style", "noscript", "svg", "template"].includes(tag) || el.hidden || el.getAttribute?.("aria-hidden") === "true") {
+      const ariaPrice = el.getAttribute?.("aria-hidden") === "true" && this._isVisiblePriceAria(el);
+      if (
+        ["script", "style", "noscript", "svg", "template"].includes(tag) ||
+        el.hidden ||
+        (el.getAttribute?.("aria-hidden") === "true" && !ariaPrice)
+      ) {
         return;
       }
       const inOverlay = this._isInOverlay(doc, win, el);
@@ -276,6 +293,15 @@ export class OneAgentChild extends JSWindowActorChild {
         return;
       }
       if (viewportOnly && vh > 0 && (r.bottom < -60 || r.top > vh + 140)) {
+        return;
+      }
+      if (ariaPrice) {
+        if (r.width >= 4 && r.height >= 4) {
+          const txt = this._spacedText(el).replace(/\n+/g, " ");
+          if (txt.length >= 2) {
+            pushLine(txt);
+          }
+        }
         return;
       }
 
@@ -492,21 +518,49 @@ export class OneAgentChild extends JSWindowActorChild {
           .slice(0, 12)
           .map(o => o.text?.trim() || o.value);
       }
+      const inChromeBand = Boolean(el.closest?.("header, nav, footer, aside, [role='navigation'], [role='banner'], [role='contentinfo']"));
+      const isSearchControl =
+        (isTextControl && (type === "search" || el.getAttribute?.("role") === "searchbox" || /search/i.test(label))) ||
+        (isButtonControl && /^search$/i.test(label));
       let prio = 2;
       if (this._isInOverlay(doc, win, el)) {
         prio = 5;
-      } else if (isTextControl || (isButtonControl && /search|go|submit|continue|accept|shop|stay/i.test(label))) {
+      } else if (isSearchControl) {
+        prio = 4;
+      } else if (!inChromeBand && isTextControl) {
+        prio = 4;
+      } else if (isButtonControl && !inChromeBand && /search|go|submit|continue|accept|stay/i.test(label)) {
         prio = 4;
       } else if (el.closest?.("main, [role='main'], article")) {
         prio = 3;
-      } else if (el.closest?.("header, nav, footer, aside, [role='navigation'], [role='banner'], [role='contentinfo']")) {
+      } else if (inChromeBand) {
         prio = 1;
       }
-      candidates.push({ item, prio, vis: visible ? 1 : 0, idx: candidates.length });
+      candidates.push({ item, prio, vis: visible ? 1 : 0, idx: candidates.length, hrefKey: rawHref && !/^javascript:/i.test(rawHref) ? this._canonicalProductKey(rawHref) : "" });
     }
 
     candidates.sort((a, b) => b.prio - a.prio || b.vis - a.vis || a.idx - b.idx);
-    return candidates.slice(0, maxCount).map(c => c.item);
+    const out = [];
+    const seenHrefIdx = new Map();
+    const isNoiseLabel = lbl => /^(?:\(\d+\)|\d+|shop now|buy now|learn more|view details|details)$/i.test(String(lbl || "").trim());
+    for (const c of candidates) {
+      if (out.length >= maxCount) {
+        break;
+      }
+      if (c.hrefKey && seenHrefIdx.has(c.hrefKey)) {
+        const prevIdx = seenHrefIdx.get(c.hrefKey);
+        const prev = out[prevIdx];
+        if (isNoiseLabel(prev.label) && !isNoiseLabel(c.item.label)) {
+          out[prevIdx] = c.item;
+        }
+        continue;
+      }
+      if (c.hrefKey) {
+        seenHrefIdx.set(c.hrefKey, out.length);
+      }
+      out.push(c.item);
+    }
+    return out;
   }
 
   _resolveTarget(doc, win, target, preferInput = false) {

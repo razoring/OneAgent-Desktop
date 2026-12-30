@@ -1520,6 +1520,8 @@ export class DesktopMode {
       activeTab: {
         url: page.url,
         title: page.title,
+        scrollY: page.scrollY || 0,
+        scrollMax: page.scrollMax || 0,
         textExcerpt: (page.text || "").slice(0, 1200),
         elements: (page.elements || []).slice(0, 30).map(e => this._compactElement(e)),
       },
@@ -1722,12 +1724,12 @@ export class DesktopMode {
         return res.ok ? res.result : { error: res.error };
       },
       screenshot: async (opts = {}) => {
-        reportStep("Taking SoM screenshot…", "screenshot");
+        const useSom = opts.som !== false && !opts.chrome;
+        reportStep(useSom ? "Taking SoM screenshot…" : "Taking clean screenshot…", "screenshot");
         if (!Services.prefs.getBoolPref("browser.oneagent.llm.vision", true)) {
           return { error: "Vision is disabled (browser.oneagent.llm.vision)" };
         }
         try {
-          const useSom = opts.som !== false && !opts.chrome;
           const shot = await this._captureScreenshot(win, { chrome: Boolean(opts.chrome), som: useSom });
           (state.chat.pendingImages ||= []).push(shot.b64);
           logs.push({ action: "page.screenshot", ok: true, som: useSom, marks: shot.marks?.length || 0 });
@@ -1737,7 +1739,9 @@ export class DesktopMode {
             marks: shot.marks,
             width: shot.width,
             height: shot.height,
-            note: "Annotated Set-of-Mark screenshot attached to next message; reference @eN tags directly in page.click/type.",
+            note: useSom
+              ? "Annotated Set-of-Mark screenshot attached to next message; reference @eN tags directly in page.click/type."
+              : "Clean screenshot attached to next message; inspect visual appearance directly.",
           };
         } catch (e) {
           logs.push({ action: "page.screenshot", ok: false, error: e.message });

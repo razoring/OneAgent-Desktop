@@ -125,26 +125,50 @@ export function capReturn(value, maxChars) {
     };
   }
   if (scrubbed && typeof scrubbed === "object") {
-    for (const k of ["rows", "hits", "results", "marks", "elements", "links", "passages"]) {
-      if (Array.isArray(scrubbed[k]) && scrubbed[k].length > 1) {
-        const total = scrubbed[k].length;
-        const copy = { ...scrubbed, [k]: [], truncated: true, shown: 0, total };
+    const arrayKeys = ["rows", "hits", "results", "marks", "elements", "links", "passages"]
+      .filter(k => Array.isArray(scrubbed[k]) && scrubbed[k].length > 0)
+      .map(k => ({ k, size: JSON.stringify(scrubbed[k]).length }))
+      .sort((a, b) => b.size - a.size);
+    if (arrayKeys.length) {
+      const copy = { ...scrubbed };
+      let truncatedInfo = [];
+      for (const { k } of arrayKeys) {
+        if (JSON.stringify(copy).length <= limit) {
+          break;
+        }
+        const arr = copy[k];
+        const total = arr.length;
+        const minKeep = arrayKeys.length > 1 ? Math.min(2, total) : 1;
         const kept = [];
-        for (const item of scrubbed[k]) {
+        for (const rawItem of arr) {
+          const item =
+            k === "passages" && rawItem && typeof rawItem.text === "string" && rawItem.text.length > 220
+              ? { ...rawItem, text: `${rawItem.text.slice(0, 217)}...` }
+              : rawItem;
           kept.push(item);
-          copy[k] = kept;
-          copy.shown = kept.length;
-          copy.hint = `Showing ${kept.length}/${total} ${k}. Slice in JS or use page.grep("term")/page.query(sel).`;
-          if (JSON.stringify(copy).length > limit) {
+          if (kept.length > minKeep && JSON.stringify({ ...copy, [k]: kept }).length > limit - 80) {
             kept.pop();
-            copy[k] = kept;
-            copy.shown = kept.length;
-            copy.hint = `Showing ${kept.length}/${total} ${k}. Slice in JS or use page.grep("term")/page.query(sel).`;
             break;
           }
         }
-        return copy;
+        copy[k] = kept;
+        if (kept.length < total) {
+          truncatedInfo.push(`${kept.length}/${total} ${k}`);
+        }
       }
+      if (JSON.stringify(copy).length > limit) {
+        const big = arrayKeys[0].k;
+        const arr = copy[big];
+        const total = scrubbed[big].length;
+        while (arr.length > 0 && JSON.stringify({ ...copy, [big]: arr }).length > limit - 80) {
+          arr.pop();
+        }
+        truncatedInfo = [`${arr.length}/${total} ${big}`];
+      }
+      const needsPageHint = arrayKeys.some(x => x.k === "rows" || x.k === "hits" || x.k === "elements");
+      copy.truncated = true;
+      copy.hint = `Showing ${truncatedInfo.length ? truncatedInfo.join(", ") : "compacted items"}. Slice/save in JS${needsPageHint ? ' or use page.grep("term")/page.query(sel)' : ""}.`;
+      return copy;
     }
   }
   const extra = json.length - limit;

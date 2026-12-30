@@ -135,6 +135,12 @@ export class AgentLoop {
         activeTab: {
           url: initialSnapshot.activeTab?.url,
           title: initialSnapshot.activeTab?.title,
+          ...(initialSnapshot.activeTab?.scrollMax > 0
+            ? { scrollY: initialSnapshot.activeTab.scrollY || 0, scrollMax: initialSnapshot.activeTab.scrollMax }
+            : {}),
+          ...(initialSnapshot.activeTab?.textExcerpt
+            ? { text: initialSnapshot.activeTab.textExcerpt.slice(0, 320) }
+            : {}),
           ...(initialSnapshot.activeTab?.elements?.length
             ? { elements: initialSnapshot.activeTab.elements.slice(0, 12) }
             : {}),

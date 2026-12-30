@@ -32,9 +32,11 @@ const EXEMPLARS = [
     id: "search",
     match: /\b(what|who|when|where|why|how|latest|news|spec|cost|rank)\b/i,
     text: `Example (background search):
-Step: Search current facts invisibly
+Step: Search current facts invisibly and save results
 <run>
-return await browser.search.background("current weather forecast", { k: 5, depth: "fast" });
+const res = await browser.search.background("current weather forecast", { k: 5, depth: "fast" });
+$state.lastSearch = res;
+return res;
 </run>`,
   },
   {
