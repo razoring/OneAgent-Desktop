@@ -219,7 +219,7 @@ export class OneAgentChild extends JSWindowActorChild {
       return true;
     }
     const idCls = `${el.id || ""} ${typeof el.className === "string" ? el.className : ""}`.toLowerCase();
-    if (/\b(?:cookie-banner|onetrust|cybotcookiebot|skip-link|skiplink|shortcuts-menu)\b/.test(idCls)) {
+    if (/\b(?:cookie-banner|onetrust|cybotcookiebot|skip-link|skiplink|shortcuts-menu|s-refinements|filter-box|facet-list|refinements|applied-filter|breadcrumbs?)\b/.test(idCls)) {
       return true;
     }
     return false;
@@ -892,6 +892,14 @@ export class OneAgentChild extends JSWindowActorChild {
       if (!nt || nt.length > 52 || /per\s+month|\/mo\b|equal\s+monthly/i.test(nt)) {
         continue;
       }
+      // Reject filter/facet price-range labels (e.g. "$1500 - $2000", "$500 to $1,000", "Under $500", "$1,000+")
+      if (
+        /(?:CA\$|C\$|US\$|€|£|\$)\s*[\d,]+(?:\.\d{2})?\s*(?:-|–|—|\bto\b)\s*(?:CA\$|C\$|US\$|€|£|\$)?\s*[\d,]+(?:\.\d{2})?/i.test(nt) ||
+        /^(?:under|over|up\s+to|above|below)\s+(?:CA\$|C\$|US\$|€|£|\$)\s*[\d,]+/i.test(nt) ||
+        /(?:CA\$|C\$|US\$|€|£|\$)\s*[\d,]+\s*\+$/i.test(nt)
+      ) {
+        continue;
+      }
       if (/^(?:save|save:|discount|off|coupon|rebate)\b/i.test(nt)) {
         continue;
       }
@@ -1330,7 +1338,8 @@ export class OneAgentChild extends JSWindowActorChild {
         const maxHits = Number(args.max) || 10;
         let re = null;
         const slashRe = !Array.isArray(rawPat) && String(rawPat).match(/^\/(.+)\/([gimsuy]*)$/);
-        if (args.regex || slashRe || (!Array.isArray(rawPat) && /\|/.test(joinedPat))) {
+        const looksRegex = !Array.isArray(rawPat) && /(?:\||\.[\*+]|\\[dswb]|\[[^\]]+\])/i.test(joinedPat);
+        if (args.regex || slashRe || looksRegex) {
           try {
             re = slashRe
               ? new RegExp(slashRe[1], slashRe[2] || "gi")
@@ -1457,7 +1466,18 @@ export class OneAgentChild extends JSWindowActorChild {
             inViewport,
           });
         }
-        return { ok: true, result: { url: this._cleanUrl(doc.location?.href || ""), count: hits.length, hits } };
+        const looksSelector = !Array.isArray(rawPat) && /^[.#][a-zA-Z_-][\w-]*$/.test(joinedPat);
+        return {
+          ok: true,
+          result: {
+            url: this._cleanUrl(doc.location?.href || ""),
+            count: hits.length,
+            hits,
+            ...(hits.length === 0 && looksSelector
+              ? { hint: `"${joinedPat}" looks like a CSS selector. page.grep() searches text; use page.query("${joinedPat}") or page.products().` }
+              : {}),
+          },
+        };
       }
       if (cmd === "outline") {
         const el = this._resolveTarget(doc, win, args.target, false);
@@ -1559,6 +1579,13 @@ export class OneAgentChild extends JSWindowActorChild {
             break;
           }
           if (hasAcceptedAncestor(el)) {
+            continue;
+          }
+          // Never treat navigation, footer, sidebar, or filter/facet/refinement bars as product cards
+          if (
+            this._isNoiseContainer(el) ||
+            el.closest?.("nav, footer, aside, [role='navigation'], [role='complementary'], [role='contentinfo'], [class*='filter-'], [class*='filters'], [class*='facet'], [class*='refinement'], [id*='refinement'], [class*='breadcrumb']")
+          ) {
             continue;
           }
           const fullTxt = this._spacedText(el).replace(/\s+/g, " ").trim();

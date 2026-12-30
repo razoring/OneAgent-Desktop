@@ -1141,12 +1141,26 @@ export class DesktopMode {
         }
         const prefixMatch = clause.match(/^(\s*(?:[-*]|\d+\.)?\s*(?:\*\*[^*]+\*\*:?\s*)?)(.+)$/);
         if (prefixMatch && prefixMatch[2].trim().length >= 3) {
-          return `${head}${prefixMatch[1]}${buildLink(id, prefixMatch[2], prefixMatch[1])}`;
+          const rest = prefixMatch[2].trim();
+          // Avoid wrapping an entire long bullet clause as one giant link block
+          if (rest.length > 60) {
+            const valMatch = rest.match(/(?:CA\$|C\$|US\$|CAD|USD|€|£|\$)\s*\d[\d,]*(?:\.\d{2})?/i);
+            if (valMatch) {
+              const vIdx = rest.indexOf(valMatch[0]);
+              const linked = buildLink(id, valMatch[0], clause);
+              return `${head}${prefixMatch[1]}${rest.slice(0, vIdx)}${linked}${rest.slice(vIdx + valMatch[0].length)}`;
+            }
+            return `${head}${prefixMatch[1]}${rest}`;
+          }
+          return `${head}${prefixMatch[1]}${buildLink(id, rest, prefixMatch[1])}`;
         }
         return `${head}${buildLink(id, clause)}`;
       });
     }
-    body = body.replace(/\[\[\/?c\d+\]\]/g, "").replace(/\[{1,2}\/?c\d*\]{0,2}/g, "");
+    body = body
+      .replace(/\[\[\/?c\d+\]\]/g, "")
+      .replace(/\[{1,2}\/?c\d*\]{0,2}/g, "")
+      .replace(/\s*\([Rr]ef:\s*@f?\d*:?e\d+\)/g, "");
     return this._autoCite(body, sources, userQuery);
   }
 
@@ -1165,6 +1179,7 @@ export class DesktopMode {
       "featured", "states", "stated", "according", "including", "include", "such",
       "like", "here", "there", "sources", "source", "results", "locations", "location",
       "comprehensive", "archive", "city", "works", "work", "art", "installations",
+      "between", "under", "priced", "price", "prices", "range", "options", "option",
     ]);
     const strip = w => w.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
     const clean = w => strip(w).toLowerCase();
@@ -1321,8 +1336,12 @@ export class DesktopMode {
               if (winToks.length < 2 || !winToks.some(w => /\d/.test(w))) {
                 continue;
               }
+              const nonNumWords = winToks.filter(w => !/\d/.test(w) && w.length >= 3 && !qWords.has(w));
+              if (!nonNumWords.length) {
+                continue;
+              }
               const candScore = winToks.reduce((a, w) => a + tokWeight(w), 0);
-              if (candScore < 4.5) {
+              if (candScore < 5.5) {
                 continue;
               }
               const need = new Set(winToks);
@@ -1661,7 +1680,7 @@ export class DesktopMode {
             view: view.slice(0, 1600),
             totalLen: full.length,
             ...(full.length > 1600
-              ? { hint: "Whole page indexed in RAG. Use page.grep('keyword') to find exact items/prices anywhere on page, page.products() for product cards, or rag.search('query') across visited pages." }
+              ? { hint: "Whole page indexed in RAG. Use page.grep('keyword') for text, page.products() for product cards, rag.search('query') across visited pages, or page.screenshot({som:false}) for visual attributes (color, images, charts)." }
               : {}),
           };
         } else {

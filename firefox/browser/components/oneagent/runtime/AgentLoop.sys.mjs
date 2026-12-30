@@ -418,6 +418,9 @@ export class AgentLoop {
         content: `<run>\n${actionBlock.code}\n</run>`,
       });
       const imgs = (state.chat.pendingImages || []).splice(0);
+      const imgNote = imgs.length
+        ? "\nVisual screenshot attached: inspect the actual image carefully to verify visual requirements (do not rely on text alone or guess appearance)."
+        : "";
       const warn = stuck
         ? "\nWARNING: Repeated or oscillating code detected; stop retrying it, use page.snapshot()/page.screenshot(), or report the blocker."
         : consecutiveErrors >= 4
@@ -428,7 +431,7 @@ export class AgentLoop {
       state.chat.messages.push({
         role: "user",
         ...(imgs.length ? { images: imgs } : {}),
-        content: `<obs>\n${JSON.stringify(obsPayload)}\n</obs>\nContinue with <run>...</run> or write the final Markdown reply.${warn}`,
+        content: `<obs>\n${JSON.stringify(obsPayload)}\n</obs>\nContinue with <run>...</run> or write the final Markdown reply.${imgNote}${warn}`,
       });
       compactObservations(state.chat.messages, state.chat.turnStartIdx, roundSummaries);
       if (stuck) {
