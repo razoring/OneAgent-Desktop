@@ -153,8 +153,8 @@ export class Prompt {
   static getVariant(explicitVariant = null) {
     const raw =
       explicitVariant ||
-      Services.prefs.getStringPref("browser.oneagent.prompt.variant", "compact");
-    return this.VARIANTS.includes(raw) ? raw : "compact";
+      Services.prefs.getStringPref("browser.oneagent.prompt.variant", "contextual_workflow");
+    return this.VARIANTS.includes(raw) ? raw : "contextual_workflow";
   }
 
   static classifyTask(userText) {
