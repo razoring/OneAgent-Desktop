@@ -53,15 +53,23 @@ export class DevtoolsSDK {
         try {
           const storage = Cc["@mozilla.org/consoleAPI-storage;1"]
             ?.getService(Ci.nsIConsoleAPIStorage);
-          const msgs = storage?.getEvents?.() || [];
-          const filtered = msgs
+          const parentMsgs = (storage?.getEvents?.() || [])
             .filter(m => (!level || m.level === level) && (m.timeStamp || 0) >= since)
-            .slice(-max)
             .map(m => ({
               level: m.level,
               ts: m.timeStamp,
               text: Array.from(m.arguments || []).map(a => String(a)).join(" ").slice(0, 240),
             }));
+          let contentMsgs = [];
+          try {
+            const cRes = await sendContent?.("console", { level, since, max });
+            if (cRes?.ok && Array.isArray(cRes.result)) {
+              contentMsgs = cRes.result;
+            }
+          } catch {}
+          const filtered = [...parentMsgs, ...contentMsgs]
+            .sort((a, b) => (a.ts || 0) - (b.ts || 0))
+            .slice(-max);
           ok("devtools.console", { count: filtered.length });
           return filtered;
         } catch (e) {

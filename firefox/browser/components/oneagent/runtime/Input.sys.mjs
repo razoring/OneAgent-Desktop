@@ -29,22 +29,34 @@ export class Input {
       return res.ok ? res.result : { error: res.error };
     };
 
+    const resolvePtrArgs = (targetOrX, yOrOpts, opts = {}) => {
+      if (typeof targetOrX === "string") {
+        const o = typeof yOrOpts === "object" && yOrOpts !== null ? yOrOpts : opts;
+        return { x: targetOrX, y: 0, opts: o || {} };
+      }
+      return { x: targetOrX, y: yOrOpts, opts: opts || {} };
+    };
+
     const mouse = {
-      move: async (x, y) => {
+      move: async (targetOrX, yOrOpts) => {
+        const { x, y } = resolvePtrArgs(targetOrX, yOrOpts);
         const res = await sendContent("mouse", { op: "move", x, y });
         return res.ok ? res.result : { error: res.error };
       },
-      down: async (x, y, button = "left") => {
-        const res = await sendContent("mouse", { op: "down", x, y, button });
+      down: async (targetOrX, yOrOpts, button = "left") => {
+        const { x, y, opts } = resolvePtrArgs(targetOrX, yOrOpts, typeof button === "string" ? { button } : button);
+        const res = await sendContent("mouse", { op: "down", x, y, button: opts.button || "left" });
         return res.ok ? res.result : { error: res.error };
       },
-      up: async (x, y, button = "left") => {
-        const res = await sendContent("mouse", { op: "up", x, y, button });
+      up: async (targetOrX, yOrOpts, button = "left") => {
+        const { x, y, opts } = resolvePtrArgs(targetOrX, yOrOpts, typeof button === "string" ? { button } : button);
+        const res = await sendContent("mouse", { op: "up", x, y, button: opts.button || "left" });
         return res.ok ? res.result : { error: res.error };
       },
-      click: async (x, y, opts = {}) => {
-        const res = await sendContent("mouse", { op: "click", x, y, button: opts.button || "left", double: Boolean(opts.double) });
-        log({ action: `page.mouse.click(${x},${y})`, ok: Boolean(res.ok) });
+      click: async (targetOrX, yOrOpts, opts = {}) => {
+        const a = resolvePtrArgs(targetOrX, yOrOpts, opts);
+        const res = await sendContent("mouse", { op: "click", x: a.x, y: a.y, button: a.opts.button || "left", double: Boolean(a.opts.double) });
+        log({ action: `page.mouse.click(${a.x},${a.y})`, ok: Boolean(res.ok) });
         return res.ok ? res.result : { error: res.error };
       },
       wheel: async (deltaY = 300, opts = {}) => {

@@ -1802,9 +1802,20 @@ export class DesktopMode {
         logs.push({ action: "page.highlight", ok: Boolean(res.ok), matched: out.matched || 0 });
         return out;
       },
-      click: async (target, brief) => {
+      click: async (target, optsOrBrief) => {
+        const opts = optsOrBrief && typeof optsOrBrief === "object" ? optsOrBrief : {};
+        const brief = typeof optsOrBrief === "string" ? optsOrBrief : opts.brief;
         reportStep(brief || `Clicking "${String(target)}"…`, "click");
-        const res = await this._sendContentCommand(win, "click", { target });
+        const res = await this._sendContentCommand(win, "click", {
+          target,
+          button: opts.button,
+          double: opts.double,
+          ctrl: opts.ctrl,
+          alt: opts.alt,
+          shift: opts.shift,
+          meta: opts.meta,
+          force: opts.force,
+        });
         if (res.ok) {
           await this._waitForTabReady(win, this._getAgentBrowser(win), 1600, false);
         }

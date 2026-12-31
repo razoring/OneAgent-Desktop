@@ -23,6 +23,7 @@ const INTERACTIVE_SELECTOR = [
   "[role='switch']",
   "[role='option']",
   "[contenteditable='true']",
+  "[draggable='true']",
   "[tabindex]",
   "toolbarbutton",
   "menuitem",
@@ -256,6 +257,11 @@ export class OneAgentChild extends JSWindowActorChild {
         (node.getAttribute?.("aria-hidden") === "true" && !this._isVisiblePriceAria(node))
       ) {
         return;
+      }
+      if (node.shadowRoot) {
+        for (const ch of node.shadowRoot.childNodes) {
+          walk(ch);
+        }
       }
       for (const ch of node.childNodes) {
         walk(ch);
@@ -659,7 +665,12 @@ export class OneAgentChild extends JSWindowActorChild {
       }
       return doc.activeElement || doc.body || doc.documentElement;
     }
-    const str = String(target).trim();
+    let str = String(target).trim();
+    if (/^e\d+$/i.test(str)) {
+      str = `@${str.toLowerCase()}`;
+    } else if (/^@E\d+$/.test(str)) {
+      str = str.toLowerCase();
+    }
     if (this._refToEl.has(str)) {
       const el = this._refToEl.get(str);
       if (el && el.isConnected) {
@@ -2063,6 +2074,7 @@ export class OneAgentChild extends JSWindowActorChild {
           dy = (doc.documentElement?.scrollHeight || 2000) - win.scrollY;
         }
         const dx = Number(args.deltaX) || 0;
+        const beforeY = Math.round(win.scrollY || 0);
         try {
           if (args.container) {
             const cel = this._resolveTarget(doc, win, args.container, false);
@@ -2087,6 +2099,10 @@ export class OneAgentChild extends JSWindowActorChild {
           }
         }
         await new Promise(r => setTimeout(r, 60));
+        if (!args.container && dy !== 0 && Math.round(win.scrollY || 0) === beforeY) {
+          win.scrollBy({ top: dy, left: dx, behavior: "instant" });
+          await new Promise(r => setTimeout(r, 40));
+        }
         const scrollMax = Math.max(0, Math.round((doc.documentElement?.scrollHeight || 0) - (win.innerHeight || 0)));
         const curY = Math.round(win.scrollY || 0);
         return {
@@ -2196,9 +2212,38 @@ export class OneAgentChild extends JSWindowActorChild {
           },
         };
       }
+      if (cmd === "console") {
+        const storage = Cc["@mozilla.org/consoleAPI-storage;1"]
+          ?.getService(Ci.nsIConsoleAPIStorage);
+        const msgs = storage?.getEvents?.(win.windowGlobalChild?.innerWindowId) || storage?.getEvents?.() || [];
+        const level = args.level;
+        const since = Number(args.since) || 0;
+        const max = Number(args.max) || 30;
+        const filtered = msgs
+          .filter(m => (!level || m.level === level) && (m.timeStamp || 0) >= since)
+          .slice(-max)
+          .map(m => ({
+            level: m.level,
+            ts: m.timeStamp,
+            text: Array.from(m.arguments || []).map(a => String(a)).join(" ").slice(0, 240),
+          }));
+        return { ok: true, result: filtered };
+      }
       if (cmd === "mouse" || cmd === "pointer") {
-        const x = Math.round(Number(args.x) || 0);
-        const y = Math.round(Number(args.y) || 0);
+        let x = Number(args.x);
+        let y = Number(args.y);
+        if (typeof args.x === "string" && !Number.isFinite(x)) {
+          const el = this._resolveTarget(doc, win, args.x, false);
+          if (!el) {
+            return { ok: false, error: `Target not found: ${args.x}` };
+          }
+          const m = this._metrics(el, win);
+          x = m.cx;
+          y = m.cy;
+        } else {
+          x = Math.round(x || 0);
+          y = Math.round(y || 0);
+        }
         const o = {
           button: args.button,
           ctrl: args.ctrl,
