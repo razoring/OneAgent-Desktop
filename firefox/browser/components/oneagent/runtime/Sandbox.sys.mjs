@@ -192,12 +192,23 @@ export function checkSyntax(code, sandbox) {
   }
 }
 
-/** Auto-add `return` on a single bare expression when model forgot it. */
+/** Auto-add `await` on un-awaited async SDK calls and `return` on a single bare expression. */
 export function normalizeCode(rawCode) {
-  const code = String(rawCode || "").trim();
+  let code = String(rawCode || "").trim();
+  code = code.replace(/^\s*(?:async\s+js|javascript|js)\s*\r?\n/i, "").trim();
   if (!code) {
     return code;
   }
+  const asyncCallRe =
+    /(^|[;{\n]\s*(?:(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=\s*|\$state\.[A-Za-z_$][\w$]*\s*=\s*|return\s+)?)(?!await\b)((?:page\.(?:snapshot|grep|read|outline|query|products|text|eval|click|type|drag|slider|select|check|hover|pressKey|scroll|waitFor|screenshot|cite|highlight|mouse\.\w+|pointer\.\w+|keyboard\.\w+)|(?:browser|sdk)\.(?:navigate|back|forward|reload|(?:tabs|bookmarks|history|sessions|themes|toolbar|addons|settings|passwords|downloads|prefs|permissions|devtools|storage|appbar|search)\.[A-Za-z]+)|rag\.search)\s*\()/gm;
+  code = code
+    .split("\n")
+    .map(line =>
+      /\bPromise\.(?:all|race|allSettled|any)\b/.test(line)
+        ? line
+        : line.replace(asyncCallRe, "$1await $2")
+    )
+    .join("\n");
   const lines = code.split("\n").map(l => l.trim()).filter(l => l && !l.startsWith("//"));
   if (
     lines.length === 1 &&

@@ -572,8 +572,34 @@ export class BrowserSDK {
         ok("prefs.reset", { name });
         return { reset: name };
       },
-      search: async prefix =>
-        Services.prefs.getChildList(String(prefix)).slice(0, 40),
+      search: async query => {
+        const q = String(query || "").trim();
+        let keys = q && !/\s/.test(q) ? Services.prefs.getChildList(q) : [];
+        if (!keys.length && q) {
+          const tokens = q
+            .toLowerCase()
+            .split(/[\s._-]+/)
+            .filter(t => t.length >= 2)
+            .map(t => t.replace(/ing$|s$/, ""));
+          const all = Services.prefs.getChildList("");
+          const scored = [];
+          for (const k of all) {
+            const kl = k.toLowerCase();
+            let hits = 0;
+            for (const tok of tokens) {
+              if (kl.includes(tok)) {
+                hits++;
+              }
+            }
+            if (hits === tokens.length && tokens.length > 0) {
+              scored.push({ k, score: hits * 10 - k.length * 0.01 });
+            }
+          }
+          scored.sort((a, b) => b.score - a.score);
+          keys = scored.slice(0, 40).map(x => x.k);
+        }
+        return keys.slice(0, 40).map(k => ({ key: k, value: prefs.get(k) }));
+      },
     };
 
     const permissions = {
@@ -585,7 +611,22 @@ export class BrowserSDK {
           state: p.state,
         }));
       },
-      set: async (url, perm, stateVal = "allow") => {
+      set: async (url, perm, stateVal) => {
+        if (!perm || /^(allow|block|default)$/i.test(String(perm)) || !stateVal || !/^(allow|block|default)$/i.test(String(stateVal))) {
+          throw new Error(
+            'Invalid arguments: browser.permissions.set(url, perm, state) requires 3 args, e.g. browser.permissions.set("https://example.com", "desktop-notification", "block"). Valid states: "allow", "block", "default".'
+          );
+        }
+        const aliases = {
+          notification: "desktop-notification",
+          notifications: "desktop-notification",
+          geolocation: "geo",
+          location: "geo",
+          mic: "microphone",
+          cam: "camera",
+          popups: "popup",
+        };
+        const normPerm = aliases[norm(perm)] || String(perm).trim();
         const uri = Services.io.newURI(url);
         const principal = Services.scriptSecurityManager.createContentPrincipal(uri, {});
         const map = {
@@ -595,12 +636,12 @@ export class BrowserSDK {
         };
         const st = map[norm(stateVal)] ?? lazy.SitePermissions.UNKNOWN;
         if (st === lazy.SitePermissions.UNKNOWN) {
-          lazy.SitePermissions.removeFromPrincipal(principal, perm);
+          lazy.SitePermissions.removeFromPrincipal(principal, normPerm);
         } else {
-          lazy.SitePermissions.setForPrincipal(principal, perm, st);
+          lazy.SitePermissions.setForPrincipal(principal, normPerm, st);
         }
-        ok("permissions.set", { perm, state: stateVal });
-        return { url, perm, state: stateVal };
+        ok("permissions.set", { perm: normPerm, state: stateVal });
+        return { url, perm: normPerm, state: stateVal };
       },
     };
 
