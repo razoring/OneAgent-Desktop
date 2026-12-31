@@ -1173,6 +1173,9 @@ export class DesktopMode {
     if (!sources?.length) {
       return text;
     }
+    if (/^\s*(?:I\s+)?(?:cannot|can't|am unable|could not|failed to)\b/i.test(text) && text.length < 350) {
+      return text;
+    }
     const STOP = new Set([
       "the", "a", "an", "of", "in", "on", "at", "to", "for", "by", "and", "or",
       "is", "was", "were", "are", "be", "been", "that", "this", "it", "with",
@@ -1811,6 +1814,7 @@ export class DesktopMode {
         const opts = optsOrBrief && typeof optsOrBrief === "object" ? optsOrBrief : {};
         const brief = typeof optsOrBrief === "string" ? optsOrBrief : opts.brief;
         reportStep(brief || `Clicking "${String(target)}"…`, "click");
+        const tabsBefore = new Set(win.gBrowser?.tabs || []);
         const res = await this._sendContentCommand(win, "click", {
           target,
           button: opts.button,
@@ -1821,15 +1825,32 @@ export class DesktopMode {
           meta: opts.meta,
           force: opts.force,
         });
+        let openedTab = null;
         if (res.ok) {
-          await this._waitForTabReady(win, this._getAgentBrowser(win), 1600, false);
+          const opened = Array.from(win.gBrowser?.tabs || []).filter(t => !tabsBefore.has(t));
+          if (opened.length > 0) {
+            const newTab = opened[opened.length - 1];
+            state.agentTab = newTab;
+            win.gBrowser.selectedTab = newTab;
+            await this._waitForTabReady(win, newTab.linkedBrowser, 3500, true);
+            openedTab = {
+              index: Array.from(win.gBrowser.tabs).indexOf(newTab),
+              url: newTab.linkedBrowser?.currentURI?.spec || "",
+              title: newTab.label || "",
+            };
+          } else {
+            await this._waitForTabReady(win, this._getAgentBrowser(win), 1600, false);
+          }
         }
         logs.push({
           action: `page.click(${JSON.stringify(target)})`,
           ok: Boolean(res.ok),
           error: res.error,
         });
-        return res.ok ? res.result : { error: res.error };
+        if (!res.ok) {
+          return { error: res.error };
+        }
+        return openedTab ? { ...res.result, openedTab } : res.result;
       },
       type: async (target, text, opts = {}) => {
         let actualText = text;
@@ -1840,6 +1861,11 @@ export class DesktopMode {
         }
         if (typeof opts === "boolean") {
           actualOpts = { submit: opts };
+        }
+        if (/\{(?:ctrl|control|cmd|meta|alt|shift)\+[a-z0-9]+\}|\{(?:del|delete|backspace|enter|tab|esc)\}/i.test(String(actualText ?? ""))) {
+          const errMsg = 'Do not put keyboard macros like {ctrl+a} or {del} inside page.type() text. page.type() clears the field automatically by default; for manual shortcuts use await page.keyboard.press("Control+a").';
+          logs.push({ action: `page.type(${JSON.stringify(target)})`, ok: false, error: errMsg });
+          return { error: errMsg };
         }
         const resolvedText = extra.resolveSecret
           ? await extra.resolveSecret(String(actualText ?? ""), this._getAgentBrowser(win)?.currentURI?.spec || "")
@@ -1906,6 +1932,15 @@ export class DesktopMode {
       },
       eval: async (codeOrFn, opts = {}) => {
         const s = typeof codeOrFn === "function" ? codeOrFn.toString() : String(codeOrFn);
+        if (
+          typeof codeOrFn === "string" &&
+          /^\s*[a-z0-9*#.:\[\]\-_,\s>+~]+\s*\{[^}]*:[^}]+;\s*\}/i.test(codeOrFn) &&
+          !/\b(const|let|var|document|window|return|function)\b|=>/.test(codeOrFn)
+        ) {
+          const errMsg = 'page.eval() expects executable JavaScript, NOT raw CSS. To inject CSS, run: const s = document.createElement("style"); s.textContent = `...`; document.head.appendChild(s);';
+          logs.push({ action: "page.eval", ok: false, error: errMsg });
+          return { error: errMsg };
+        }
         const isFnExpr =
           typeof codeOrFn === "function" ||
           /^\s*(?:async\s+)?(?:function\b|\([^)]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>)/.test(s);
@@ -2035,8 +2070,12 @@ export class DesktopMode {
           logs.push({ action: "browser.tabs.list()", count: list.length });
           return list;
         },
-        open: async (url = "about:newtab", opts = {}) => {
-          const options = typeof opts === "boolean" ? { active: opts } : opts || {};
+        open: async (urlOrSpec = "about:newtab", opts = {}) => {
+          const url = urlOrSpec && typeof urlOrSpec === "object" ? urlOrSpec.url || "about:newtab" : urlOrSpec;
+          const options = {
+            ...(urlOrSpec && typeof urlOrSpec === "object" ? urlOrSpec : {}),
+            ...(typeof opts === "boolean" ? { active: opts } : opts || {}),
+          };
           const fullUrl =
             !url || url === "about:newtab"
               ? "about:newtab"
@@ -2571,7 +2610,17 @@ export class DesktopMode {
       let msg = err?.message || String(err);
       const subMatch = msg.match(/page\.(keyboard|mouse|pointer)\.([a-zA-Z0-9_]+)\s+is not a function/i);
       const nsMatch = msg.match(/(?:browser|sdk)\.([a-zA-Z0-9_]+)\.[a-zA-Z0-9_]+\s+is not a function/i);
-      if (subMatch) {
+      if (/page\.rightClick\s+is not a function/i.test(msg)) {
+        msg += ' — Use await page.click(target, { button: "right" }) or await page.mouse.click(target, { button: "right" }).';
+      } else if (/page\.waitForTimeout\s+is not a function/i.test(msg)) {
+        msg += " — Use await page.waitFor(ms).";
+      } else if (/plan\.[a-zA-Z0-9_]+\s+is not a function/i.test(msg)) {
+        msg += " — Valid plan methods: set(steps[]), done(i, note), add(step), status().";
+      } else if (/(?:browser|sdk)\.tabs\.restore\s+is not a function/i.test(msg)) {
+        msg += " — To reopen a closed tab, use await browser.sessions.closedTabs() and await browser.sessions.restore(0).";
+      } else if (/browser\.preferences\b.*is undefined|can't access property .* browser\.preferences/i.test(msg)) {
+        msg += " — browser.preferences does not exist. Use browser.settings.* (searchEngines, setDefaultSearchEngine) or browser.prefs.* (search, get, set).";
+      } else if (subMatch) {
         const sub = subMatch[1].toLowerCase();
         const valid = Object.keys(pageAPI[sub] || {}).join(", ");
         msg += ` — Valid page.${sub} methods: ${valid}.`;
