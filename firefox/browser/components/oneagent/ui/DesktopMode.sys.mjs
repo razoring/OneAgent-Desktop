@@ -1161,6 +1161,10 @@ export class DesktopMode {
       .replace(/\[\[\/?c\d+\]\]/g, "")
       .replace(/\[{1,2}\/?c\d*\]{0,2}/g, "")
       .replace(/\s*\([Rr]ef:\s*@f?\d*:?e\d+\)/g, "");
+    const hasHttpLink = /\]\(https?:\/\//i.test(body);
+    if (hasHttpLink) {
+      return body;
+    }
     return this._autoCite(body, sources, userQuery);
   }
 

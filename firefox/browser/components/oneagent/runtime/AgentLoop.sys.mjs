@@ -164,6 +164,8 @@ export class AgentLoop {
     state.chat.lastObsKey = host.obsKey(initialSnapshot);
     const staticSystem = Prompt.buildSystem(LLMTransport.plannerModel, promptText);
     const traceRounds = [];
+    let nudgedDraft = "";
+    let unchangedMutations = 0;
 
     for (let round = 1; round <= maxRounds && !abortController.signal.aborted; round++) {
       const forceFinal = round === maxRounds;
@@ -307,8 +309,9 @@ export class AgentLoop {
         // Single generic finish gate: pending plan steps OR factual question with zero sources read.
         const pending = (state.chat.plan || []).filter(st => !st.done);
         const noSource = taskInfo.isFactual && !(state.chat.sources || []).length && !state.chat.readSomething;
-        if (!finishNudged && !forceFinal && (pending.length || noSource)) {
+        if (!finishNudged && !forceFinal && ((pending.length >= 2 || (pending.length && cleanedContent.length < 100)) || noSource)) {
           finishNudged = true;
+          nudgedDraft = cleanedContent;
           const reason = pending.length
             ? `Pending plan steps remain: ${JSON.stringify(pending.map(st => st.text))}. Execute them or explain the blocker.`
             : "Verify claims by reading a source or running browser.search.background(query) before answering.";
@@ -317,11 +320,15 @@ export class AgentLoop {
           turn.browserRunning = false;
           continue;
         }
+        const effectiveContent =
+          finishNudged && nudgedDraft && cleanedContent.length < 120 && nudgedDraft.length > cleanedContent.length
+            ? nudgedDraft
+            : cleanedContent;
         const stripRe = /<run[^>]*>[\s\S]*?(?:<\/run>|$)|```(?:browser|js|javascript)[^\n]*\n[\s\S]*?(?:```|$)/gi;
         turn.thinkingDone = true;
         turn.browserRunning = false;
         turn.finalText = host.resolveCitations(
-          cleanedContent.replace(stripRe, "").trim() || cleanedContent,
+          effectiveContent.replace(stripRe, "").trim() || effectiveContent,
           state.chat.sources,
           turn.userText
         );
@@ -378,6 +385,11 @@ export class AgentLoop {
       // Surface swallowed sub-action failures (e.g. page.click/type returning {error})
       const actionErrors = (execResult.actions || []).filter(a => a && a.ok === false);
       const roundFailed = !execResult.ok || actionErrors.length > 0;
+      if (execResult.unchanged && /\b(click|type|drag|mouse|pointer|scroll|pressKey)\b/.test(actionBlock.code)) {
+        unchangedMutations++;
+      } else {
+        unchangedMutations = 0;
+      }
 
       // Detect repeated or alternating failures -> trigger replan with think next round
       if (roundFailed) {
@@ -441,11 +453,13 @@ export class AgentLoop {
         : "";
       const warn = stuck
         ? "\nWARNING: Repeated or oscillating code detected; stop retrying it, use page.snapshot()/page.screenshot(), or report the blocker."
-        : consecutiveErrors >= 4
-          ? "\nWARNING: 4 consecutive failing rounds. Check valid API methods (page.snapshot, page.grep, page.products, page.query, page.text, page.click, page.type, page.screenshot) or explain the blocker."
-          : failCount >= 2 || consecutiveErrors >= 2
-            ? "\nWARNING: Recent actions failed; rethink strategy using the exact error message."
-            : "";
+        : unchangedMutations >= 2
+          ? "\nWARNING: Consecutive DOM/input actions produced no observable state change; inspect the page with page.snapshot() or page.screenshot(), or try a different approach."
+          : consecutiveErrors >= 4
+            ? "\nWARNING: 4 consecutive failing rounds. Check valid API methods (page.snapshot, page.grep, page.products, page.query, page.text, page.click, page.type, page.screenshot) or explain the blocker."
+            : failCount >= 2 || consecutiveErrors >= 2
+              ? "\nWARNING: Recent actions failed; rethink strategy using the exact error message."
+              : "";
       state.chat.messages.push({
         role: "user",
         ...(imgs.length ? { images: imgs } : {}),
