@@ -3,6 +3,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 export const HELP_DOCS = {
+  tabs: "list() open(url) focus(id) close(id) reload(id) duplicate(id)",
   bookmarks: "search(q) add({title,url}) remove(url)",
   history: "search(q,{max}) query({text,from,to,domain,limit}) visits(url) topSites() deleteUrl(url)*",
   sessions: "closedTabs() restore(index) clearData(['history','cookies','cache','downloads','formdata'])*",

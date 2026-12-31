@@ -4,7 +4,7 @@
 
 const PIP_URI = "chrome://browser/content/oneagent/desktop-pip.xhtml";
 import { LLMTransport } from "moz-src:///browser/components/oneagent/core/LLMTransport.sys.mjs";
-import { Prompt } from "moz-src:///browser/components/oneagent/core/Prompt.sys.mjs";
+import { Prompt, HELP_DOCS } from "moz-src:///browser/components/oneagent/core/Prompt.sys.mjs";
 import { AgentLoop } from "moz-src:///browser/components/oneagent/runtime/AgentLoop.sys.mjs";
 import { PageIndex } from "moz-src:///browser/components/oneagent/runtime/PageIndex.sys.mjs";
 import { Input } from "moz-src:///browser/components/oneagent/runtime/Input.sys.mjs";
@@ -2427,7 +2427,27 @@ export class DesktopMode {
       });
       sandbox.browser = this._exposeToSandbox(browserAPI, sandbox);
       sandbox.page = this._exposeToSandbox(pageAPI, sandbox);
-      sandbox.sdk = this._exposeToSandbox(extra.sdk, sandbox);
+      const sdkObj = Object.assign(
+        Object.create(null),
+        extra.sdk,
+        extra.namespaces,
+        {
+          tabs: extra.tabs,
+          search: extra.search,
+          appbar: extra.appbar,
+        }
+      );
+      sandbox.sdk = this._exposeToSandbox(sdkObj, sandbox);
+      sandbox.console = this._exposeToSandbox(
+        {
+          log() {},
+          info() {},
+          warn() {},
+          error() {},
+          debug() {},
+        },
+        sandbox
+      );
       sandbox.chrome = this._exposeToSandbox(extra.namespaces.chrome, sandbox);
       sandbox.fs = this._exposeToSandbox(sys.fs, sandbox);
       sandbox.shell = this._exposeToSandbox(sys.shell, sandbox);
@@ -2533,7 +2553,22 @@ export class DesktopMode {
       };
     } catch (err) {
       let msg = err?.message || String(err);
-      if (/page\.[a-zA-Z0-9_]+\s+is not a function/i.test(msg)) {
+      const subMatch = msg.match(/page\.(keyboard|mouse|pointer)\.([a-zA-Z0-9_]+)\s+is not a function/i);
+      const nsMatch = msg.match(/(?:browser|sdk)\.([a-zA-Z0-9_]+)\.[a-zA-Z0-9_]+\s+is not a function/i);
+      if (subMatch) {
+        const sub = subMatch[1].toLowerCase();
+        const valid =
+          sub === "keyboard"
+            ? "type, press, down, up, shortcut, combo, insertText"
+            : "move, down, up, click, dblclick, rightClick, wheel, drag";
+        msg += ` — Valid page.${sub} methods: ${valid}.`;
+      } else if (nsMatch) {
+        const ns = nsMatch[1].toLowerCase();
+        const doc = HELP_DOCS?.[ns];
+        msg += doc
+          ? ` — Valid browser.${ns} methods: ${doc}`
+          : ` — Call sdk.help("${ns}") to inspect valid methods.`;
+      } else if (/page\.[a-zA-Z0-9_]+\s+is not a function/i.test(msg)) {
         msg += " — Valid page methods: snapshot, grep, read, outline, query, products, text, click, type, drag, mouse, pointer, keyboard, slider, select, check, hover, pressKey, scroll, waitFor, screenshot, cite, highlight, eval.";
       } else if (/grep\(\.\.\.\)\.all is not a function/i.test(msg)) {
         msg += " — page.grep() returns { url, count, hits } (await it directly; no .all()).";
@@ -2542,6 +2577,8 @@ export class DesktopMode {
       } else if (/\b(tabs|settings|history|bookmarks|addons|themes|toolbar|passwords|downloads|prefs|permissions|devtools|storage|appbar|clipboard)\s+is not defined/i.test(msg)) {
         const ns = msg.match(/\b(tabs|settings|history|bookmarks|addons|themes|toolbar|passwords|downloads|prefs|permissions|devtools|storage|appbar|clipboard)\b/i)?.[1];
         msg += ` — Use browser.${ns}.* instead of bare ${ns}.* (call sdk.help("${ns}") for methods).`;
+      } else if (/is not iterable|Cannot read properties of undefined/i.test(msg)) {
+        msg += " — Check if an async page.* or browser.* call is missing `await`.";
       } else if (/\.(?:match|includes)\s+is not a function/i.test(msg)) {
         msg += " — page.text() returns {url,totalLen,offset,text} and page.read() returns {url,title,view,totalLen}; access .text or .view.";
       } else if (/can't access property "(?:filter|map|concat|slice|forEach|find|length)".*\.(?:items|hits|value)\s+is undefined/i.test(msg)) {
@@ -2965,7 +3002,12 @@ export class DesktopMode {
   }
 
   static _obsKey(snap) {
-    return `${snap?.activeTab?.url}|${snap?.activeTab?.title}|${snap?.tabs?.length}`;
+    const els = (snap?.elements || [])
+      .slice(0, 12)
+      .map(e => `${e.ref}:${e.label || e.text || ""}`)
+      .join(",");
+    const scrollBucket = Math.floor((snap?.scrollY || 0) / 150);
+    return `${snap?.activeTab?.url}|${snap?.activeTab?.title}|${snap?.tabs?.length}|${scrollBucket}|${els}`;
   }
 
   // Keep full observations for the 5 most recent rounds; compact older ones less aggressively.
