@@ -200,7 +200,7 @@ export function normalizeCode(rawCode) {
     return code;
   }
   const asyncCallRe =
-    /(^|[;{\n]\s*(?:(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=\s*|\$state\.[A-Za-z_$][\w$]*\s*=\s*|return\s+)?)(?!await\b)((?:page\.(?:snapshot|grep|read|outline|query|products|text|eval|click|type|drag|slider|select|check|hover|pressKey|scroll|waitFor|screenshot|cite|highlight|mouse\.\w+|pointer\.\w+|keyboard\.\w+)|(?:browser|sdk)\.(?:navigate|back|forward|reload|(?:tabs|bookmarks|history|sessions|themes|toolbar|addons|settings|passwords|downloads|prefs|permissions|devtools|storage|appbar|search)\.[A-Za-z]+)|rag\.search)\s*\()/gm;
+    /((?:^|[;{\n])\s*(?:(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=\s*|\$state\.[A-Za-z_$][\w$]*\s*=\s*|return\s+)?)(?!await\b)((?:page\.(?:snapshot|grep|read|outline|query|products|text|eval|click|type|drag|slider|select|check|hover|pressKey|scroll|waitFor|screenshot|cite|highlight|mouse\.\w+|pointer\.\w+|keyboard\.\w+)|(?:browser|sdk)\.(?:navigate|back|forward|reload|(?:tabs|bookmarks|history|sessions|themes|toolbar|addons|settings|passwords|downloads|prefs|permissions|devtools|storage|appbar|search)\.[A-Za-z]+)|rag\.search)\s*\()/gm;
   code = code
     .split("\n")
     .map(line =>
