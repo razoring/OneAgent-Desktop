@@ -66,20 +66,24 @@ export class Input {
     };
 
     const pointer = {
-      down: async (x, y, opts = {}) => {
-        const res = await sendContent("pointer", { op: "down", x, y, button: opts.button || "left", pressure: opts.pressure });
+      down: async (targetOrX, yOrOpts, opts = {}) => {
+        const a = resolvePtrArgs(targetOrX, yOrOpts, opts);
+        const res = await sendContent("pointer", { op: "down", x: a.x, y: a.y, button: a.opts.button || "left", pressure: a.opts.pressure });
         return res.ok ? res.result : { error: res.error };
       },
-      move: async (x, y, opts = {}) => {
-        const res = await sendContent("pointer", { op: "move", x, y, steps: opts.steps, pressure: opts.pressure });
+      move: async (targetOrX, yOrOpts, opts = {}) => {
+        const a = resolvePtrArgs(targetOrX, yOrOpts, opts);
+        const res = await sendContent("pointer", { op: "move", x: a.x, y: a.y, steps: a.opts.steps, pressure: a.opts.pressure });
         return res.ok ? res.result : { error: res.error };
       },
-      up: async (x, y, opts = {}) => {
-        const res = await sendContent("pointer", { op: "up", x, y, button: opts.button || "left" });
+      up: async (targetOrX, yOrOpts, opts = {}) => {
+        const a = resolvePtrArgs(targetOrX, yOrOpts, opts);
+        const res = await sendContent("pointer", { op: "up", x: a.x, y: a.y, button: a.opts.button || "left" });
         return res.ok ? res.result : { error: res.error };
       },
-      click: async (x, y, opts = {}) => {
-        const res = await sendContent("pointer", { op: "click", x, y, button: opts.button || "left", double: Boolean(opts.double), pressure: opts.pressure });
+      click: async (targetOrX, yOrOpts, opts = {}) => {
+        const a = resolvePtrArgs(targetOrX, yOrOpts, opts);
+        const res = await sendContent("pointer", { op: "click", x: a.x, y: a.y, button: a.opts.button || "left", double: Boolean(a.opts.double), pressure: a.opts.pressure });
         return res.ok ? res.result : { error: res.error };
       },
       wheel: async (deltaY = 300, opts = {}) => {

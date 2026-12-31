@@ -944,9 +944,10 @@ export class DesktopMode {
           ? parsed.map(x => [x.id, x])
           : Object.entries(parsed || {});
         for (const [id, info] of entries) {
-          if (id && info?.url) {
+          const rawUrl = String(info?.url || "").split("#")[0].trim();
+          if (id && /^https?:\/\//i.test(rawUrl) && !/\[.*\]|XXXXX|\(Inferred|example\.com/i.test(rawUrl)) {
             citeMap.set(String(id).trim(), {
-              url: String(info.url).split("#")[0],
+              url: rawUrl,
               quote: String(info.quote || "").replace(/\s+/g, " ").trim(),
             });
           }
@@ -1161,7 +1162,7 @@ export class DesktopMode {
       .replace(/\[\[\/?c\d+\]\]/g, "")
       .replace(/\[{1,2}\/?c\d*\]{0,2}/g, "")
       .replace(/\s*\([Rr]ef:\s*@f?\d*:?e\d+\)/g, "");
-    const hasHttpLink = /\]\(https?:\/\//i.test(body);
+    const hasHttpLink = citeMap.size > 0 && /\]\(https?:\/\//i.test(body);
     if (hasHttpLink) {
       return body;
     }
@@ -2447,9 +2448,9 @@ export class DesktopMode {
         extra.sdk,
         extra.namespaces,
         {
-          tabs: extra.tabs,
-          search: extra.search,
-          appbar: extra.appbar,
+          tabs: browserAPI.tabs,
+          search: wrappedSearch,
+          appbar: browserAPI.appbar,
         }
       );
       sandbox.sdk = this._exposeToSandbox(sdkObj, sandbox);
@@ -2572,10 +2573,7 @@ export class DesktopMode {
       const nsMatch = msg.match(/(?:browser|sdk)\.([a-zA-Z0-9_]+)\.[a-zA-Z0-9_]+\s+is not a function/i);
       if (subMatch) {
         const sub = subMatch[1].toLowerCase();
-        const valid =
-          sub === "keyboard"
-            ? "type, press, down, up, shortcut, combo, insertText"
-            : "move, down, up, click, dblclick, rightClick, wheel, drag";
+        const valid = Object.keys(pageAPI[sub] || {}).join(", ");
         msg += ` — Valid page.${sub} methods: ${valid}.`;
       } else if (nsMatch) {
         const ns = nsMatch[1].toLowerCase();
@@ -2592,12 +2590,12 @@ export class DesktopMode {
       } else if (/\b(tabs|settings|history|bookmarks|addons|themes|toolbar|passwords|downloads|prefs|permissions|devtools|storage|appbar|clipboard)\s+is not defined/i.test(msg)) {
         const ns = msg.match(/\b(tabs|settings|history|bookmarks|addons|themes|toolbar|passwords|downloads|prefs|permissions|devtools|storage|appbar|clipboard)\b/i)?.[1];
         msg += ` — Use browser.${ns}.* instead of bare ${ns}.* (call sdk.help("${ns}") for methods).`;
-      } else if (/is not iterable|Cannot read properties of undefined/i.test(msg)) {
-        msg += " — Check if an async page.* or browser.* call is missing `await`.";
       } else if (/\.(?:match|includes)\s+is not a function/i.test(msg)) {
         msg += " — page.text() returns {url,totalLen,offset,text} and page.read() returns {url,title,view,totalLen}; access .text or .view.";
       } else if (/can't access property "(?:filter|map|concat|slice|forEach|find|length)".*\.(?:items|hits|value)\s+is undefined/i.test(msg)) {
         msg += " — The JS variable you stored is already a plain Array (only truncated display output wraps it in {items:[...]}). Call .filter()/.map() directly on your $state variable, NOT .items, .hits, or .value.";
+      } else if (/can't access property "[^"]+", .+ is undefined|is not iterable|Cannot read properties of undefined/i.test(msg)) {
+        msg += " — Check if an async page.* or browser.* call is missing `await`.";
       }
       return {
         ok: false,
@@ -3017,11 +3015,11 @@ export class DesktopMode {
   }
 
   static _obsKey(snap) {
-    const els = (snap?.elements || [])
+    const els = (snap?.activeTab?.elements || [])
       .slice(0, 12)
-      .map(e => `${e.ref}:${e.label || e.text || ""}`)
+      .map(e => (typeof e === "string" ? e : `${e?.ref || ""}:${e?.label || e?.text || ""}`))
       .join(",");
-    const scrollBucket = Math.floor((snap?.scrollY || 0) / 150);
+    const scrollBucket = Math.round((snap?.activeTab?.scrollY || 0) / 150);
     return `${snap?.activeTab?.url}|${snap?.activeTab?.title}|${snap?.tabs?.length}|${scrollBucket}|${els}`;
   }
 

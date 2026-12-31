@@ -666,10 +666,9 @@ export class OneAgentChild extends JSWindowActorChild {
       return doc.activeElement || doc.body || doc.documentElement;
     }
     let str = String(target).trim();
-    if (/^e\d+$/i.test(str)) {
-      str = `@${str.toLowerCase()}`;
-    } else if (/^@E\d+$/.test(str)) {
-      str = str.toLowerCase();
+    const refPrefix = str.match(/^@?(e\d+)(?:\s|$)/i);
+    if (refPrefix) {
+      str = `@${refPrefix[1].toLowerCase()}`;
     }
     if (this._refToEl.has(str)) {
       const el = this._refToEl.get(str);
@@ -2080,7 +2079,13 @@ export class OneAgentChild extends JSWindowActorChild {
             const cel = this._resolveTarget(doc, win, args.container, false);
             const r = cel?.getBoundingClientRect();
             if (r) {
+              const cBeforeY = Math.round(cel.scrollTop || 0);
               await this._input.wheel(r.left + r.width / 2, r.top + r.height / 2, dx, dy);
+              await new Promise(res => setTimeout(res, 60));
+              if (dy !== 0 && Math.abs(Math.round(cel.scrollTop || 0) - cBeforeY) < 2) {
+                cel.scrollBy?.({ top: dy, left: dx, behavior: "instant" });
+                await new Promise(res => setTimeout(res, 40));
+              }
               return { ok: true, result: { scrollY: Math.round(cel.scrollTop), scrollX: Math.round(cel.scrollLeft), trusted: true } };
             }
           }
@@ -2215,7 +2220,11 @@ export class OneAgentChild extends JSWindowActorChild {
       if (cmd === "console") {
         const storage = Cc["@mozilla.org/consoleAPI-storage;1"]
           ?.getService(Ci.nsIConsoleAPIStorage);
-        const msgs = storage?.getEvents?.(win.windowGlobalChild?.innerWindowId) || storage?.getEvents?.() || [];
+        const innerId = win.windowUtils?.currentInnerWindowID ?? win.windowGlobalChild?.innerWindowId;
+        let msgs = (innerId && storage?.getEvents?.(innerId)) || [];
+        if (!msgs.length) {
+          msgs = storage?.getEvents?.() || [];
+        }
         const level = args.level;
         const since = Number(args.since) || 0;
         const max = Number(args.max) || 30;

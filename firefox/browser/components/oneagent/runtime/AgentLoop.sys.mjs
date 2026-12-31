@@ -313,7 +313,7 @@ export class AgentLoop {
           finishNudged = true;
           nudgedDraft = cleanedContent;
           const reason = pending.length
-            ? `Pending plan steps remain: ${JSON.stringify(pending.map(st => st.text))}. Execute them or explain the blocker.`
+            ? `Pending plan steps remain: ${JSON.stringify(pending.map(st => st.text))}. Execute them or explain the blocker. If you already finished, include the complete standalone answer in your reply.`
             : "Verify claims by reading a source or running browser.search.background(query) before answering.";
           state.chat.messages.push({ role: "assistant", content: cleanedContent });
           state.chat.messages.push({ role: "user", content: reason });
@@ -321,7 +321,12 @@ export class AgentLoop {
           continue;
         }
         const effectiveContent =
-          finishNudged && nudgedDraft && cleanedContent.length < 120 && nudgedDraft.length > cleanedContent.length
+          finishNudged &&
+          nudgedDraft &&
+          nudgedDraft.length > cleanedContent.length &&
+          (cleanedContent.length < 120 ||
+            (cleanedContent.length < 220 &&
+              /\b(previous turn|plan execution complete|already (executed|presented|completed))\b/i.test(cleanedContent)))
             ? nudgedDraft
             : cleanedContent;
         const stripRe = /<run[^>]*>[\s\S]*?(?:<\/run>|$)|```(?:browser|js|javascript)[^\n]*\n[\s\S]*?(?:```|$)/gi;
