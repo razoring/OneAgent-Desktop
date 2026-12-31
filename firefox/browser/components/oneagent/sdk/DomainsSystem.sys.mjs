@@ -306,7 +306,7 @@ export class DomainsSystem {
   static create(ctx) {
     const { win, state, log, step, attachedFiles = [] } = ctx;
     const ok = (action, extra = {}) => log({ action, ok: true, ...extra });
-    const gate = what => PermissionGate.confirm(win, what);
+    const gate = what => PermissionGate.confirm(win, what, state);
     const attachedPaths = attachedFiles.map(f => f.path).filter(Boolean);
 
     const checkFs = async (op, pathStr) => {

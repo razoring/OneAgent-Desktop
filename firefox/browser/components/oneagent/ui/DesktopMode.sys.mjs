@@ -1409,7 +1409,7 @@ export class DesktopMode {
   }
 
   /** Capture the agent tab (with Set-of-Mark annotations by default) as downscaled JPEG base64. */
-  static async _captureScreenshot(win, { chrome = false, som = true, maxWidth = 1024 } = {}) {
+  static async _captureScreenshot(win, { chrome = false, som = true, maxWidth = 1024, grid = false } = {}) {
     const doc = win.document;
     let src;
     let w;
@@ -1446,12 +1446,39 @@ export class DesktopMode {
     const c = doc.createElementNS("http://www.w3.org/1999/xhtml", "canvas");
     c.width = Math.max(1, Math.round(w * scale));
     c.height = Math.max(1, Math.round(h * scale));
-    c.getContext("2d").drawImage(src, 0, 0, c.width, c.height);
+    const ctx2d = c.getContext("2d");
+    ctx2d.drawImage(src, 0, 0, c.width, c.height);
+    if (grid && w > 0 && h > 0) {
+      ctx2d.save();
+      ctx2d.strokeStyle = "rgba(239, 68, 68, 0.35)";
+      ctx2d.fillStyle = "rgba(239, 68, 68, 0.85)";
+      ctx2d.font = "10px monospace";
+      ctx2d.lineWidth = 1;
+      for (let gx = 100; gx < w; gx += 100) {
+        const px = Math.round(gx * scale) + 0.5;
+        ctx2d.beginPath();
+        ctx2d.moveTo(px, 0);
+        ctx2d.lineTo(px, c.height);
+        ctx2d.stroke();
+        ctx2d.fillText(String(gx), px + 2, 11);
+      }
+      for (let gy = 100; gy < h; gy += 100) {
+        const py = Math.round(gy * scale) + 0.5;
+        ctx2d.beginPath();
+        ctx2d.moveTo(0, py);
+        ctx2d.lineTo(c.width, py);
+        ctx2d.stroke();
+        ctx2d.fillText(String(gy), 2, py - 2);
+      }
+      ctx2d.restore();
+    }
     src.close?.();
     return {
       b64: c.toDataURL("image/jpeg", 0.72).split(",")[1],
       width: c.width,
       height: c.height,
+      viewportWidth: w,
+      viewportHeight: h,
       marks,
     };
   }
@@ -1677,6 +1704,7 @@ export class DesktopMode {
             url: res.result.url,
             title: res.result.title,
             source,
+            ...(res.result.totalPages ? { totalPages: res.result.totalPages } : {}),
             scrollY: res.result.scrollY,
             scrollMax: res.result.scrollMax,
             view: view.slice(0, 1600),
@@ -1730,18 +1758,24 @@ export class DesktopMode {
           return { error: "Vision is disabled (browser.oneagent.llm.vision)" };
         }
         try {
-          const shot = await this._captureScreenshot(win, { chrome: Boolean(opts.chrome), som: useSom });
+          const shot = await this._captureScreenshot(win, { chrome: Boolean(opts.chrome), som: useSom, grid: Boolean(opts.grid) });
           (state.chat.pendingImages ||= []).push(shot.b64);
           logs.push({ action: "page.screenshot", ok: true, som: useSom, marks: shot.marks?.length || 0 });
+          const coordHint = ` CSS coordinate space for page.mouse/page.drag: 0..${shot.viewportWidth} x 0..${shot.viewportHeight}.`;
           return {
             captured: true,
             som: useSom,
+            grid: Boolean(opts.grid),
             marks: shot.marks,
+            viewportWidth: shot.viewportWidth,
+            viewportHeight: shot.viewportHeight,
+            imageWidth: shot.width,
+            imageHeight: shot.height,
             width: shot.width,
             height: shot.height,
-            note: useSom
+            note: (useSom
               ? "Annotated Set-of-Mark screenshot attached to next message; reference @eN tags directly in page.click/type."
-              : "Clean screenshot attached to next message; inspect visual appearance directly.",
+              : "Clean screenshot attached to next message; inspect visual appearance directly.") + coordHint,
           };
         } catch (e) {
           logs.push({ action: "page.screenshot", ok: false, error: e.message });
@@ -1854,13 +1888,16 @@ export class DesktopMode {
         const res = await this._sendContentCommand(win, "waitForSettled", { maxWaitMs: Number(ms) || 800, quietMs: 80 });
         return res.ok ? res.result : { settled: false };
       },
-      eval: async codeOrFn => {
+      eval: async (codeOrFn, opts = {}) => {
         const s = typeof codeOrFn === "function" ? codeOrFn.toString() : String(codeOrFn);
         const isFnExpr =
           typeof codeOrFn === "function" ||
           /^\s*(?:async\s+)?(?:function\b|\([^)]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>)/.test(s);
         const body = isFnExpr ? `return (${s})(document, window);` : s;
-        const res = await this._sendContentCommand(win, "eval", { code: body });
+        const res = await this._sendContentCommand(win, "eval", {
+          code: body,
+          ...(Number.isInteger(opts?.frame) ? { frame: opts.frame } : {}),
+        });
         logs.push({ action: "page.eval", ok: Boolean(res.ok), error: res.error });
         return res.ok ? res.result : { error: res.error };
       },
@@ -2626,9 +2663,9 @@ export class DesktopMode {
     }
   }
 
-  static exportChatDebug(win) {
+  static exportThreadData(win) {
     const state = this._getState(win);
-    const payload = {
+    return {
       exportedAt: new Date().toISOString(),
       model: LLMTransport.plannerModel,
       title: state.chat?.title || "New chat",
@@ -2653,6 +2690,10 @@ export class DesktopMode {
         done: t.done,
       })),
     };
+  }
+
+  static exportChatDebug(win) {
+    const payload = this.exportThreadData(win);
     const json = JSON.stringify(payload, null, 2);
     const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
     const fp = Cc["@mozilla.org/filepicker;1"].createInstance(Ci.nsIFilePicker);

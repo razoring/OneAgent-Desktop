@@ -101,13 +101,22 @@ export class OneAgentParent extends JSWindowActorParent {
       return topRes;
     }
 
-    let frameIdx = 0;
+    let frameIdx = Number.isInteger(args?.frame) ? args.frame : 0;
     let forwardedArgs = args;
     const rawTarget = typeof args?.target === "string" ? args.target.trim() : "";
     const fm = rawTarget.match(/^@f(\d+):(.+)$/);
     if (fm) {
       frameIdx = Number(fm[1]);
       forwardedArgs = { ...args, target: `@${fm[2].replace(/^@/, "")}` };
+    } else if (typeof args?.from === "string") {
+      const ff = args.from.trim().match(/^@f(\d+):(.+)$/);
+      if (ff) {
+        frameIdx = Number(ff[1]);
+        const cleanTo = typeof args.to === "string"
+          ? args.to.trim().replace(new RegExp(`^@f${ff[1]}:`), "@").replace(/^@@/, "@")
+          : args.to;
+        forwardedArgs = { ...args, from: `@${ff[2].replace(/^@/, "")}`, to: cleanTo };
+      }
     }
 
     const wgp = frames[frameIdx] || frames[0];

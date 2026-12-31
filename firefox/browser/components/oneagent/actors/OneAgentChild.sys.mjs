@@ -44,7 +44,65 @@ export class OneAgentChild extends JSWindowActorChild {
     this._refFingerprints = new Map();
     this._styledWins = new WeakSet();
     this._highlightRanges = new WeakMap();
+    this._pdfCache = new Map();
     this._nextId = null;
+  }
+
+  async _extractPdfPages(win) {
+    try {
+      const key = String(win.document?.location?.href || "").split("#")[0];
+      const app = win?.wrappedJSObject?.PDFViewerApplication || Cu.waiveXrays(win)?.PDFViewerApplication;
+      if (this._pdfCache.has(key)) {
+        return { ...this._pdfCache.get(key), curPage: Number(app?.page) || 1 };
+      }
+      let pdfDoc = app?.pdfDocument;
+      let loadedToDestroy = null;
+      if (!pdfDoc?.numPages && (win.document?.contentType === "application/pdf" || /\.pdf(?:$|[?#])/i.test(key))) {
+        const resp = await fetch(key);
+        if (!resp.ok) {
+          return null;
+        }
+        const data = new Uint8Array(await resp.arrayBuffer());
+        const pdfjs = await import("resource://pdf.js/build/pdf.mjs");
+        if (pdfjs.GlobalWorkerOptions && !pdfjs.GlobalWorkerOptions.workerSrc) {
+          pdfjs.GlobalWorkerOptions.workerSrc = "resource://pdf.js/build/pdf.worker.mjs";
+        }
+        loadedToDestroy = await pdfjs.getDocument({ data, useSystemFonts: true, disableFontFace: true }).promise;
+        pdfDoc = loadedToDestroy;
+      }
+      if (!pdfDoc?.numPages) {
+        return null;
+      }
+      const total = Math.min(pdfDoc.numPages, 250);
+      const pages = [];
+      for (let p = 1; p <= total; p++) {
+        const pg = await pdfDoc.getPage(p);
+        const tc = await pg.getTextContent();
+        const txt = (tc?.items || [])
+          .map(it => (it.str || "") + (it.hasEOL ? "\n" : " "))
+          .join("")
+          .replace(/[ \t]+/g, " ")
+          .replace(/\s*\n\s*/g, "\n")
+          .trim();
+        pages.push(txt);
+      }
+      const fullText = pages
+        .map((t, i) => `[Page ${i + 1}]\n${t}`)
+        .join("\n\n")
+        .slice(0, 200000);
+      const entry = { numPages: pdfDoc.numPages, pages, fullText };
+      this._pdfCache.set(key, entry);
+      if (this._pdfCache.size > 6) {
+        this._pdfCache.delete(this._pdfCache.keys().next().value);
+      }
+      if (loadedToDestroy) {
+        loadedToDestroy.destroy?.().catch?.(() => {});
+      }
+      return { ...entry, curPage: Number(app?.page) || 1 };
+    } catch (e) {
+      console.error("OneAgent _extractPdfPages error:", e);
+      return null;
+    }
   }
 
   _ensureRefSeed(win) {
@@ -559,6 +617,32 @@ export class OneAgentChild extends JSWindowActorChild {
         seenHrefIdx.set(c.hrefKey, out.length);
       }
       out.push(c.item);
+    }
+    if (out.length < maxCount) {
+      for (const cv of this._queryAllDeep(doc, "canvas")) {
+        if (out.length >= maxCount) {
+          break;
+        }
+        const st = win.getComputedStyle(cv);
+        if (st.display === "none" || st.visibility === "hidden" || parseFloat(st.opacity) === 0) {
+          continue;
+        }
+        const r = cv.getBoundingClientRect();
+        if (r.width < 120 || r.height < 120) {
+          continue;
+        }
+        const vis = win.innerHeight <= 0 || (r.bottom >= 0 && r.top <= win.innerHeight && r.right >= 0 && r.left <= win.innerWidth);
+        if (scope === "viewport" && !vis) {
+          continue;
+        }
+        out.push({
+          ref: this._getRef(cv),
+          tag: "canvas",
+          label: cv.getAttribute?.("aria-label") || cv.id || "canvas",
+          rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) },
+          ...(!vis ? { offscreen: true } : {}),
+        });
+      }
     }
     return out;
   }
@@ -1220,7 +1304,13 @@ export class OneAgentChild extends JSWindowActorChild {
       tag.style.backgroundColor = col;
       tag.textContent = item.ref.slice(1);
       overlay.append(box, tag);
-      marks.push({ ref: item.ref, tag: item.tag, label: item.label, ...(item.value ? { value: item.value } : {}) });
+      marks.push({
+        ref: item.ref,
+        tag: item.tag,
+        label: item.label,
+        ...(item.rect ? { rect: item.rect } : {}),
+        ...(item.value ? { value: item.value } : {}),
+      });
     });
     root.appendChild(overlay);
     return marks;
@@ -1412,6 +1502,60 @@ export class OneAgentChild extends JSWindowActorChild {
           .split(/\s+/)
           .map(t => t.replace(/^[^\p{L}\p{N}$]+|[^\p{L}\p{N}]+$/gu, ""))
           .filter(t => t.length >= 2);
+        const pdf = await this._extractPdfPages(win);
+        if (pdf) {
+          const pdfHits = [];
+          for (let pi = 0; pi < pdf.pages.length && pdfHits.length < maxHits; pi++) {
+            const pText = pdf.pages[pi].replace(/\s+/g, " ").trim();
+            if (!pText) {
+              continue;
+            }
+            let matchIdx = -1;
+            if (re) {
+              re.lastIndex = 0;
+              const m = re.exec(pText);
+              if (m) {
+                matchIdx = m.index;
+              }
+            }
+            if (matchIdx === -1 && kwTokens.length) {
+              const low = pText.toLowerCase();
+              let matchedToks = 0;
+              for (const tok of kwTokens) {
+                const idx = low.indexOf(tok);
+                if (idx !== -1) {
+                  matchedToks++;
+                  if (matchIdx === -1 || idx < matchIdx) {
+                    matchIdx = idx;
+                  }
+                }
+              }
+              const minNeeded = kwTokens.length <= 2 ? kwTokens.length : Math.ceil(kwTokens.length * 0.75);
+              if (matchedToks < minNeeded) {
+                matchIdx = -1;
+              }
+            }
+            if (matchIdx !== -1) {
+              const start = Math.max(0, matchIdx - Math.floor(ctxLen * 0.45));
+              const end = Math.min(pText.length, start + ctxLen * 2);
+              pdfHits.push({
+                index: pdfHits.length + 1,
+                page: pi + 1,
+                text: pText.slice(start, end).trim(),
+                inViewport: pi + 1 === pdf.curPage,
+              });
+            }
+          }
+          return {
+            ok: true,
+            result: {
+              url: this._cleanUrl(doc.location?.href || ""),
+              totalPages: pdf.numPages,
+              count: pdfHits.length,
+              hits: pdfHits,
+            },
+          };
+        }
         const priceRe = /(?:CA\$|C\$|US\$|USD|CAD|EUR|GBP|€|£|\$)\s*\d{1,3}(?:[,\s]\d{3})*(?:\.\d{2})?/;
 
         // Collect visible semantic blocks so multi-tag text & prices stay together
@@ -1596,13 +1740,17 @@ export class OneAgentChild extends JSWindowActorChild {
         return { ok: true, result: { count: rows.length, rows } };
       }
       if (cmd === "text") {
-        const full = (doc.body?.innerText || doc.documentElement?.textContent || "").replace(/\s+/g, " ").trim();
+        const pdf = await this._extractPdfPages(win);
+        const full = pdf
+          ? pdf.fullText
+          : (doc.body?.innerText || doc.documentElement?.textContent || "").replace(/\s+/g, " ").trim();
         const offset = Math.max(0, Number(args.offset) || 0);
         const len = Math.min(8000, Number(args.len) || 3000);
         return {
           ok: true,
           result: {
             url: doc.location?.href || "",
+            ...(pdf ? { totalPages: pdf.numPages } : {}),
             totalLen: full.length,
             offset,
             text: full.slice(offset, offset + len),
@@ -1689,9 +1837,26 @@ export class OneAgentChild extends JSWindowActorChild {
       }
       if (cmd === "observe") {
         const elements = this._collectElements(doc, win, args);
+        const pdf = await this._extractPdfPages(win);
+        const scrollMax = Math.max(0, Math.round((doc.documentElement?.scrollHeight || 0) - (win.innerHeight || 0)));
+        if (pdf) {
+          const curTxt = pdf.pages[(pdf.curPage || 1) - 1] || pdf.pages[0] || "";
+          return {
+            ok: true,
+            result: {
+              url: doc.location?.href || "",
+              title: doc.title || "",
+              text: `[Page ${pdf.curPage}/${pdf.numPages}]\n${curTxt}`.slice(0, 2800),
+              fullText: args.brief ? undefined : pdf.fullText,
+              totalPages: pdf.numPages,
+              scrollY: Math.round(win.scrollY || 0),
+              scrollMax,
+              elements,
+            },
+          };
+        }
         const viewportText = this._extractCleanText(doc, win, { viewportOnly: true, maxChars: 2800 });
         const fullClean = args.brief ? undefined : this._extractCleanText(doc, win, { viewportOnly: false, maxChars: 45000 });
-        const scrollMax = Math.max(0, Math.round((doc.documentElement?.scrollHeight || 0) - (win.innerHeight || 0)));
         return {
           ok: true,
           result: {
@@ -2172,6 +2337,14 @@ export class OneAgentChild extends JSWindowActorChild {
         try {
           const res = await this._input.pressChord(args.chord, { holdMs: args.holdMs });
           return { ok: true, result: { chord: args.chord, consumed: res.consumed, trusted: true } };
+        } catch (e) {
+          return { ok: false, error: e?.message || String(e) };
+        }
+      }
+      if (cmd === "keyState") {
+        try {
+          const res = await this._input.keyState(args.key, Boolean(args.down));
+          return { ok: true, result: { ...res, trusted: true } };
         } catch (e) {
           return { ok: false, error: e?.message || String(e) };
         }

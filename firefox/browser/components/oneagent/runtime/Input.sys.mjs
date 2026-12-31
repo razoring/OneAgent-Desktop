@@ -23,6 +23,7 @@ export class Input {
         steps: Number(opts.steps) || 12,
         holdMs: Number(opts.holdMs) || 80,
         html5: opts.html5,
+        ...(Number.isInteger(opts.frame) ? { frame: opts.frame } : {}),
       });
       log({ action: `page.drag(${JSON.stringify(from)}, ${JSON.stringify(to)})`, ok: Boolean(res.ok), error: res.error });
       return res.ok ? res.result : { error: res.error };
@@ -86,9 +87,31 @@ export class Input {
         log({ action: "page.keyboard.type", ok: Boolean(res.ok), error: res.error });
         return res.ok ? res.result : { error: res.error };
       },
-      press: async chord => {
-        const res = await sendContent("pressChord", { chord: String(chord || "Enter") });
+      press: async (chord, opts = {}) => {
+        const res = await sendContent("pressChord", {
+          chord: String(chord || "Enter"),
+          holdMs: Number(opts?.holdMs) || 0,
+          ...(Number.isInteger(opts?.frame) ? { frame: opts.frame } : {}),
+        });
         log({ action: `page.keyboard.press(${JSON.stringify(chord)})`, ok: Boolean(res.ok), error: res.error });
+        return res.ok ? res.result : { error: res.error };
+      },
+      down: async (key, opts = {}) => {
+        const res = await sendContent("keyState", {
+          key: String(key),
+          down: true,
+          ...(Number.isInteger(opts?.frame) ? { frame: opts.frame } : {}),
+        });
+        log({ action: `page.keyboard.down(${JSON.stringify(key)})`, ok: Boolean(res.ok), error: res.error });
+        return res.ok ? res.result : { error: res.error };
+      },
+      up: async (key, opts = {}) => {
+        const res = await sendContent("keyState", {
+          key: String(key),
+          down: false,
+          ...(Number.isInteger(opts?.frame) ? { frame: opts.frame } : {}),
+        });
+        log({ action: `page.keyboard.up(${JSON.stringify(key)})`, ok: Boolean(res.ok), error: res.error });
         return res.ok ? res.result : { error: res.error };
       },
     };

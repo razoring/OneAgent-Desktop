@@ -378,6 +378,18 @@ export class NativeInput {
     return this._withTIP((tip, entry) => this._pressInner(tip, entry, key, o));
   }
 
+  async keyState(keyArg, isDown) {
+    return this._withTIP((tip, entry) => {
+      const key = keyArg === "Space" ? " " : keyArg === "Esc" ? "Escape" : keyArg;
+      const spec = this._keySpec(tip, key);
+      if (!spec) {
+        throw new Error(`Unknown key: ${key}`);
+      }
+      this._rawKey(tip, entry, key, Boolean(isDown));
+      return { key, down: Boolean(isDown) };
+    });
+  }
+
   async pressChord(chord, o = {}) {
     const parts = String(chord || "Enter")
       .split("+")

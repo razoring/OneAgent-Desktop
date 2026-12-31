@@ -43,8 +43,7 @@ export class PermissionGate {
     const tainted = taintRule && Boolean(state?.chat?.readSomething);
     const needPrompt =
       trustLevel === "strict" ||
-      tainted ||
-      (trustLevel === "ask" && !state?.chat?.taskApproved);
+      (trustLevel === "ask" && (tainted || !state?.chat?.taskApproved));
 
     if (!needPrompt) {
       TraceLogger.writeAudit({ action: what, allowed: true, via: trustLevel });
@@ -122,14 +121,8 @@ export class BrowserSDK {
     const bookmarks = {
       search: async q => {
         const out = [];
-        await lazy.PlacesUtils.bookmarks.fetch(
-          { query: String(q) },
-          b => out.push({ guid: b.guid, title: b.title, url: b.url?.href })
-        ).catch(() => {});
-        if (!out.length) {
-          for (const b of await lazy.PlacesUtils.bookmarks.search({ query: String(q) })) {
-            out.push({ guid: b.guid, title: b.title, url: b.url?.href });
-          }
+        for (const b of await lazy.PlacesUtils.bookmarks.search({ query: String(q) })) {
+          out.push({ guid: b.guid, title: b.title, url: b.url?.href });
         }
         ok("bookmarks.search", { count: out.length });
         return out.slice(0, 40);
@@ -417,7 +410,7 @@ export class BrowserSDK {
         return { filled: Boolean(res.ok), username: login.username };
       },
       reveal: async guid => {
-        const all = await Services.logins.getAllLogins();
+        const all = await (Services.logins.getAllLoginsAsync ? Services.logins.getAllLoginsAsync() : Services.logins.getAllLogins());
         const l = all.find(x => x.guid === guid);
         if (!l) {
           return { error: "Login not found" };
@@ -434,7 +427,7 @@ export class BrowserSDK {
       get: async origin => {
         const matches = origin
           ? await Services.logins.searchLoginsAsync({ origin })
-          : await Services.logins.getAllLogins();
+          : await (Services.logins.getAllLoginsAsync ? Services.logins.getAllLoginsAsync() : Services.logins.getAllLogins());
         const l = matches[0];
         if (!l) {
           return { error: `No saved login for ${origin}` };
@@ -456,7 +449,7 @@ export class BrowserSDK {
         return { saved: true, origin, username };
       },
       remove: async guid => {
-        const all = await Services.logins.getAllLogins();
+        const all = await (Services.logins.getAllLoginsAsync ? Services.logins.getAllLoginsAsync() : Services.logins.getAllLogins());
         const l = all.find(x => x.guid === guid);
         if (!l) {
           return { error: "Login not found" };
@@ -485,11 +478,40 @@ export class BrowserSDK {
     const downloads = {
       list: async () => {
         const list = await lazy.Downloads.getList(lazy.Downloads.ALL);
-        return (await list.getAll()).slice(-30).map(d => ({
+        return (await list.getAll()).slice(-30).map((d, id) => ({
+          id,
           url: d.source.url,
           path: d.target.path,
           done: d.succeeded,
+          canceled: d.canceled,
+          inProgress: !d.stopped,
         }));
+      },
+      start: async url => {
+        await gate(`download file from ${url}`);
+        const dir = await lazy.Downloads.getPreferredDownloadsDirectory();
+        const u = new URL(String(url));
+        const base = (u.pathname.split("/").pop() || "download.bin").replace(/[^a-zA-Z0-9._-]/g, "_") || "download.bin";
+        const target = PathUtils.join(dir, `${Date.now()}_${base}`);
+        const dl = await lazy.Downloads.createDownload({ source: String(url), target });
+        const list = await lazy.Downloads.getList(lazy.Downloads.ALL);
+        await list.add(dl);
+        dl.start().catch(() => {});
+        const all = await list.getAll();
+        const id = all.indexOf(dl);
+        ok("downloads.start", { url: String(url) });
+        return { id, url: String(url), path: target };
+      },
+      cancel: async id => {
+        const list = await lazy.Downloads.getList(lazy.Downloads.ALL);
+        const all = await list.getAll();
+        const dl = all[Number(id)];
+        if (!dl) {
+          return { error: `Download not found: ${id}` };
+        }
+        await dl.cancel();
+        ok("downloads.cancel", { id: Number(id) });
+        return { canceled: true, id: Number(id) };
       },
       openManager: async () => {
         win.BrowserCommands?.downloadsUI?.();
@@ -622,7 +644,7 @@ export class BrowserSDK {
       },
     };
 
-    const { devtools, storage } = DevtoolsSDK.create({ win, gate, ok, sendContent });
+    const { devtools, storage } = DevtoolsSDK.create({ win, state, gate, ok, sendContent });
 
     return {
       sdk,

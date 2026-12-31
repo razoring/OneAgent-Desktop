@@ -152,7 +152,7 @@ export class Prompt {
       routingHint,
       `Core globals (always await; no Playwright locator/waitForSelector):`,
       `- State: $state, plan.set(steps[]), plan.done(i,note), plan.add(s), plan.status(), compare(rows,{by,dir}), extract.prices(txt), util.matchModel(title,q)`,
-      `- Page: page.snapshot(opts?), page.grep(pat,opts?)->{count,hits}, page.read(), page.outline(ref), page.query(sel,opts?)->{count,rows}, page.products()->{count,rows}, page.text(opts?), page.click(t), page.type(target,txt,opts?), page.drag(from,to,opts?), page.mouse, page.pointer, page.keyboard, page.slider(t,v), page.select(t,v), page.check(t,b), page.scroll(dir: "down"|"up"|"top"|"bottom"), page.waitFor(ms), page.screenshot(opts?)`,
+      `- Page: page.snapshot(opts?), page.grep(pat,opts?)->{count,hits}, page.read(), page.outline(ref), page.query(sel,opts?)->{count,rows}, page.products()->{count,rows}, page.text(opts?), page.eval(codeOrFn,opts?), page.click(t), page.type(target,txt,opts?), page.drag(from,to,opts?) [ref/sel/{x,y}], page.mouse.click/move/down/up(x,y), page.pointer, page.keyboard.press(chord,{holdMs?})/down(k)/up(k)/type(txt), page.slider(t,v), page.select(t,v), page.check(t,b), page.scroll(dir: "down"|"up"|"top"|"bottom"), page.waitFor(ms), page.screenshot(opts?) [{som?,grid?}]`,
       `- RAG & Search: rag.search(q,opts?), browser.search.background(q,opts?), browser.search.open(q,opts?)`,
       `- Nav/Tabs: browser.navigate(url) [reuses blank/newtab or your prior tab; preserves user tabs], browser.back(), browser.forward(), browser.reload(), browser.tabs.list/open/target/switch/close/pin/duplicate/mute/group/move/discard`,
       `- Full Browser (call sdk.help("ns") for details): ${Object.keys(HELP_DOCS).join(", ")}`,

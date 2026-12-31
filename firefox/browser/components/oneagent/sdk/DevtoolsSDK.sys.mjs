@@ -45,7 +45,7 @@ function ensureNetworkObserver() {
 }
 
 export class DevtoolsSDK {
-  static create({ win, gate, ok, sendContent }) {
+  static create({ win, state, gate, ok, sendContent }) {
     ensureNetworkObserver();
 
     const devtools = {
@@ -78,7 +78,14 @@ export class DevtoolsSDK {
       },
       open: async (tool = "webconsole") => {
         try {
-          await lazy.DevToolsShim.showToolboxForTab(win.gBrowser.selectedTab, { toolId: tool });
+          const targetTab = state?.agentTab && !state.agentTab.closing ? state.agentTab : win.gBrowser.selectedTab;
+          if (targetTab && targetTab !== win.gBrowser.selectedTab) {
+            win.gBrowser.selectedTab = targetTab;
+          }
+          await Promise.race([
+            lazy.DevToolsShim.showToolboxForTab(targetTab, { toolId: tool }),
+            new Promise(r => win.setTimeout(r, 4000)),
+          ]);
           ok("devtools.open", { tool });
           return { opened: tool };
         } catch (e) {
